@@ -30,9 +30,12 @@ def fingerprint(*parts: Any) -> str:
 class _Entry:
     def __init__(self) -> None:
         self.done = threading.Event()
+        self.stop = threading.Event()
         self.result: Any = None
         self.error: Any = None
         self.finished_at = 0.0
+        self.waiters = 0
+        self.cancelled = False
 
 
 class PaidCalls:
@@ -40,42 +43,66 @@ class PaidCalls:
         self._entries: dict[str, _Entry] = {}
         self._lock = threading.Lock()
 
-    def run(self, key: str, work: Callable[[], Any], call: Call) -> tuple[Any, bool]:
+    def run(
+        self, key: str, work: Callable[[threading.Event], Any], call: Call
+    ) -> tuple[Any, bool]:
         """Return ``(result, reused)``; raises ``Cancelled`` while the work goes on."""
-        now = time.monotonic()
-        with self._lock:
-            for old, entry in list(self._entries.items()):
-                if entry.done.is_set() and now - entry.finished_at > _KEEP_UNCLAIMED_S:
-                    del self._entries[old]
-            entry = self._entries.get(key)
-            reused = entry is not None
-            if entry is None:
-                entry = self._entries[key] = _Entry()
-                threading.Thread(target=self._work, args=(entry, work), daemon=True).start()
-        while not entry.done.wait(0.1):
-            call.check()
-        call.check()
-        with self._lock:
-            if self._entries.get(key) is entry:
-                del self._entries[key]
-        if entry.error is not None:
-            raise entry.error
-        return entry.result, reused
+        while True:
+            now = time.monotonic()
+            with self._lock:
+                call.check()  # Preflight may have taken longer than the client was willing to wait.
+                for old, entry in list(self._entries.items()):
+                    if entry.done.is_set() and now - entry.finished_at > _KEEP_UNCLAIMED_S:
+                        del self._entries[old]
+                entry = self._entries.get(key)
+                reused = entry is not None
+                if entry is None:
+                    entry = self._entries[key] = _Entry()
+                    entry.waiters = 1
+                    threading.Thread(
+                        target=self._work, args=(key, entry, work), daemon=True
+                    ).start()
+                else:
+                    entry.waiters += 1
+                    entry.stop.clear()
+            try:
+                while not entry.done.wait(0.1):
+                    call.check()
+                call.check()
+            except BaseException:
+                with self._lock:
+                    entry.waiters = max(0, entry.waiters - 1)
+                    if entry.waiters == 0 and not entry.done.is_set():
+                        entry.stop.set()
+                raise
+            with self._lock:
+                entry.waiters = max(0, entry.waiters - 1)
+                if self._entries.get(key) is entry:
+                    del self._entries[key]
+            if entry.cancelled:
+                # Previous waiters abandoned this entry before sending; start fresh for this caller.
+                continue
+            if entry.error is not None:
+                raise entry.error
+            return entry.result, reused
 
     def has(self, key: str) -> bool:
         with self._lock:
             return key in self._entries
 
-    @staticmethod
-    def _work(entry: _Entry, work: Callable[[], Any]) -> None:
+    def _work(self, key: str, entry: _Entry, work: Callable[[threading.Event], Any]) -> None:
         try:
-            entry.result = work()
+            entry.result = work(entry.stop)
         except ToolError as exc:
             entry.error = exc
+            entry.cancelled = bool(getattr(exc, "cancelled", False))
         except Exception as exc:
             entry.error = ToolError(f"Unexpected {type(exc).__name__}: {exc}")
-        entry.finished_at = time.monotonic()
-        entry.done.set()
+        with self._lock:
+            entry.finished_at = time.monotonic()
+            if entry.cancelled and self._entries.get(key) is entry:
+                del self._entries[key]
+            entry.done.set()
 
     def drain(self, seconds: float) -> None:
         """Give running paid requests a moment to save their result before the process ends."""

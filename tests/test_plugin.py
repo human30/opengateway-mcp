@@ -14,7 +14,7 @@ from fake_gateway import KEY, Gateway
 from stdio_client import ROOT, Client
 
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-from opengateway_mcp import __version__
+from opengateway_mcp import __version__, api, tools
 
 # From https://antigravity.google/schemas/v1/plugin.json, which allows no other field.
 FIELDS = {
@@ -83,9 +83,9 @@ class PluginTest(unittest.TestCase):
             self.assertTrue(1 <= len(fields["description"]) <= 1024)
 
     def test_documents_name_only_real_tools(self):
-        real = set(
-            re.findall(r'"(opengateway_[a-z_]+)",\n', load("scripts/opengateway_mcp/tools.py"))
-        )
+        box = tools.Toolbox(api.Api(api.Settings({})))
+        listing = tools.build(box)
+        real = {tool.name for tool in listing}
         self.assertEqual(len(real), 12)
         for name in ("README.md", "skills/opengateway/SKILL.md"):
             named = set(re.findall(r"`(opengateway_[a-z_]+)`", load(name)))
