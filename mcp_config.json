@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "api": {
+      "command": "python3",
+      "args": ["${PLUGIN_ROOT}/scripts/server.py"],
+      "env": { "OPENGATEWAY_API_KEY": "${OPENGATEWAY_API_KEY}" },
+      "timeoutSeconds": 600,
+      "variables": [
+        {
+          "name": "OPENGATEWAY_API_KEY",
+          "title": "OpenGateway API key",
+          "description": "The key every request is billed to. A spending limit on the key keeps costs in hand.",
+          "link": "https://opengateway.ai/"
+        }
+      ]
+    }
+  }
+}

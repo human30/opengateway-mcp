@@ -1,0 +1,17 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "opengateway",
+  "displayName": "OpenGateway",
+  "description": "Chat with many models, speak, transcribe, make images and video, judge and embed text, and check your balance through your own OpenGateway key.",
+  "version": "0.1.0",
+  "suggestedPrompts": [
+    "OpenGateway 잔액이 얼마나 남았어?",
+    "이 문장을 한국어 음성 파일로 만들어줘: 안녕하세요, 반가워요.",
+    "OpenGateway로 고양이가 창가에 앉아 있는 그림을 그려줘"
+  ],
+  "author": { "name": "human30", "url": "https://github.com/human30" },
+  "homepage": "https://github.com/human30/opengateway-mcp",
+  "repository": "https://github.com/human30/opengateway-mcp",
+  "license": "MIT",
+  "keywords": ["opengateway", "llm", "tts", "stt", "image", "video", "embedding", "decision"]
+}
