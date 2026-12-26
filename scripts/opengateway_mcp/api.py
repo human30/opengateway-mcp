@@ -67,7 +67,7 @@ class Settings:
         self.image_model = read("OPENGATEWAY_IMAGE_MODEL") or "sionic-ai/flux-3-image-klein"
 
     def redact(self, value: str) -> str:
-        return value.replace(self.key, "[API key]") if len(self.key) > 7 else value
+        return value.replace(self.key, "[API key]") if self.key else value
 
 
 def _base_url(raw: str) -> str:
@@ -109,23 +109,31 @@ class Api:
         except (NotSent, NoAnswer) as exc:
             raise ToolError(f"OpenGateway could not be reached: {exc}.") from None
 
-    def post_paid(self, path: str, body: bytes, content_type: str) -> Reply:
+    def post_paid(
+        self,
+        path: str,
+        body: bytes,
+        content_type: str,
+        stop: Optional[threading.Event] = None,
+    ) -> Reply:
         """Send a billable request and return its 2xx answer.
 
         It goes out again only after an answer that says it was turned away before it started.
         """
         headers = self.headers(content_type=content_type)
         for attempt in range(1, ATTEMPTS + 1):
+            if stop is not None and stop.is_set():
+                raise CancelledBeforeSend("Cancelled before sending the next paid request.")
             try:
                 reply = send(
                     "POST",
-                    self.settings.base_url + path,
+                    f"{self.settings.base_url}{path}",
                     headers=headers,
                     body=body,
                     timeout=PAID_TIMEOUT_S,
                 )
             except NotSent as exc:
-                raise ToolError(
+                raise NotBilled(
                     f"OpenGateway could not be reached: {exc}. Nothing was sent or billed."
                 ) from None
             except NoAnswer as exc:
@@ -137,18 +145,24 @@ class Api:
                 if attempt == ATTEMPTS or not _turned_away(reply.status, code):
                     raise self.failure(reply.status, code, message)
                 wait = _retry_after(reply, float(attempt), 10.0)
-            time.sleep(wait)
+            if stop is not None:
+                stop.wait(wait)
+            else:
+                time.sleep(wait)
         raise AssertionError("unreachable")
 
-    def post_json(self, path: str, body: dict[str, Any]) -> Reply:
-        return self.post_paid(path, json.dumps(body).encode("utf-8"), "application/json")
+    def post_json(
+        self, path: str, body: dict[str, Any], stop: Optional[threading.Event] = None
+    ) -> Reply:
+        return self.post_paid(path, json.dumps(body).encode("utf-8"), "application/json", stop)
 
     def failure(self, status: int, code: str, message: str, *, paid: bool = True) -> "HttpFailure":
         said = f"OpenGateway answered HTTP {status}{f' ({code})' if code else ''}: {message}"
         parts = [said.rstrip(".") + "."]
         if code in _HINTS:
             parts.append(_HINTS[code])
-        doubt = paid and (status >= 500 or status == 408) and not _turned_away(status, code)
+        rejected = status in (400, 401, 402, 403, 404, 405, 413, 415, 422)
+        doubt = paid and not rejected and not _turned_away(status, code)
         if doubt:
             parts.append(MAYBE_BILLED)
         return HttpFailure(" ".join(parts), status, code, doubt)
@@ -186,6 +200,16 @@ MAYBE_BILLED = (
 )
 
 
+class NotBilled(ToolError):
+    """No paid request left this process, or every attempt was clearly refused."""
+
+
+class CancelledBeforeSend(NotBilled):
+    """All waiting callers cancelled before sending a paid attempt."""
+
+    cancelled = True
+
+
 class HttpFailure(ToolError):
     def __init__(self, message: str, status: int, code: str, maybe_billed: bool):
         super().__init__(message)
@@ -210,10 +234,10 @@ def paid_json(reply: Reply) -> dict[str, Any]:
     try:
         with reply:
             payload = reply.json()
-    except NoAnswer as exc:
+    except (NoAnswer, ToolError) as exc:
         raise Unanswered(str(exc)) from None
-    if not isinstance(payload, dict):
-        raise Unanswered("the answer had an unexpected form")
+    if not isinstance(payload, dict) or payload.get("error") is not None:
+        raise Unanswered("the answer contained an error or had an unexpected form")
     return payload
 
 
@@ -221,7 +245,7 @@ def paid_bytes(reply: Reply, max_bytes: int) -> bytes:
     try:
         with reply:
             return reply.read(max_bytes)
-    except NoAnswer as exc:
+    except (NoAnswer, ToolError) as exc:
         raise Unanswered(str(exc)) from None
 
 
@@ -249,7 +273,7 @@ def read_error(reply: Reply) -> tuple[str, str]:
 def _turned_away(status: int, code: str) -> bool:
     """True for the answers that OpenGateway documents as "rejected before it started"."""
     return (
-        status == 529
+        (status == 529 and code == "overloaded")
         or (status == 429 and code == "concurrency_limit_exceeded")
         or (status == 503 and code == "budget_unavailable")
     )

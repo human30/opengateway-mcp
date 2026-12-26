@@ -136,8 +136,11 @@ def send(
     except urllib.error.HTTPError as exc:
         return Reply(exc)
     except urllib.error.URLError as exc:
-        # urllib wraps only what goes wrong up to the last byte of the request.
-        raise NotSent(_reason(exc.reason)) from exc
+        # urllib also wraps errors during writes: a partial send cannot be ruled out.
+        preflight = (socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError)
+        if isinstance(exc.reason, preflight):
+            raise NotSent(_reason(exc.reason)) from exc
+        raise NoAnswer(_reason(exc.reason)) from exc
     except (OSError, http.client.HTTPException) as exc:
         raise NoAnswer(_reason(exc)) from exc
 

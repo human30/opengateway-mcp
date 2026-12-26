@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any, Optional
@@ -17,6 +18,7 @@ from urllib.parse import quote, urljoin
 from .api import (
     Api,
     HttpFailure,
+    NotBilled,
     Unanswered,
     get_settled,
     paid_bytes,
@@ -25,9 +27,20 @@ from .api import (
     read_error,
 )
 from .files import Outputs, data_url, extension, load_media, sniff, stamp
-from .jobs import JobStore
-from .mcp_stdio import Call, Tool, ToolError, text
+from .mcp_stdio import Call, ToolError, text
 from .once import PaidCalls, fingerprint
+from .schemas import (
+    DECIDE_IMAGE_MODEL,
+    DECIDE_TEXT_MODEL,
+    EMBED_MODEL,
+    ENDPOINTS,
+    STT_MODEL,
+    TTS_MODEL,
+    VIDEO_MODEL,
+    VIDEO_SIZES,
+    build as build,
+)
+from .video_orders import VIDEO_OVER, VideoOrders
 from .web import (
     REDIRECTS,
     NoAnswer,
@@ -48,67 +61,11 @@ MAX_IMAGES_TOTAL = 32 * MIB
 MAX_AUDIO = 100 * MIB
 MAX_VIDEO = 1024 * MIB
 
-TTS_MODEL = "sionic-ai/qwen3-tts-1.7b"
-STT_MODEL = "sionic-ai/qwen3-asr-1.7b"
-VIDEO_MODEL = "minimax/MiniMax-H3"
-DECIDE_TEXT_MODEL = "sionic-ai/decider-4b"
-DECIDE_IMAGE_MODEL = "sionic-ai/jev-omni"
-EMBED_MODEL = "sionic-ai/comsat-embed-ko-8b-preview"
-
 IMAGE_SIZES = {"landscape": "1536x1024", "square": "1024x1024", "portrait": "1024x1536"}
-VIDEO_SIZES = {
-    "16:9": {"480p": "832x468", "768p": "1344x756", "2K": "2560x1440"},
-    "9:16": {"480p": "468x832", "768p": "756x1344", "2K": "1440x2560"},
-    "1:1": {"480p": "480x480", "768p": "768x768", "2K": "1440x1440"},
-    "4:3": {"480p": "640x480", "768p": "1024x768", "2K": "1920x1440"},
-    "3:4": {"480p": "480x640", "768p": "768x1024", "2K": "1440x1920"},
-    "21:9": {"480p": "1120x480", "768p": "1792x768", "2K": "3360x1440"},
-}
+VIDEO_ACTIVE = ("queued", "pending", "in_progress", "processing", "running")
 VIDEO_DONE = ("completed", "succeeded")
-VIDEO_OVER = ("failed", "cancelled", "canceled", "expired")
-SAME_VIDEO_S = 24 * 3600
 EMBED_BATCH = 128
-ENDPOINTS = {
-    "chat": ("chat_completions", "responses"),
-    "text_to_speech": ("audio_speech",),
-    "transcription": ("audio_transcriptions",),
-    "image": ("images_generations",),
-    "image_edit": ("images_edits",),
-    "video": ("videos",),
-    "decision": ("decisions",),
-    "embedding": ("embeddings",),
-}
-
-SAVE_TO = {
-    "type": "string",
-    "description": "Absolute folder or file path for the result, such as the workspace. Existing "
-    "files are never overwritten. Default: this server's own outputs folder.",
-}
-PREVIEW = {
-    "type": "boolean",
-    "description": "Also put the picture itself into the answer when it is under 1 MB. "
-    "Default false: the saved file's path is enough for most uses.",
-}
 REUSED = "This is the answer to the same request made a moment ago; it was not billed again."
-
-
-def _strings(description: str, low: int, high: int) -> dict[str, Any]:
-    items = {"type": "string"}
-    return {
-        "type": "array",
-        "items": items,
-        "minItems": low,
-        "maxItems": high,
-        "description": description,
-    }
-
-
-def _choice(description: str, *values: str) -> dict[str, Any]:
-    return {"type": "string", "enum": list(values), "description": description}
-
-
-def _string(description: str) -> dict[str, Any]:
-    return {"type": "string", "description": description}
 
 
 def _required_text(args: dict[str, Any], name: str) -> str:
@@ -122,7 +79,8 @@ class Toolbox:
     def __init__(self, api: Api):
         self.api = api
         self.outputs = Outputs(api.settings.output_dir)
-        self.jobs = JobStore(os.path.join(api.settings.data_dir, "jobs"))
+        scope = fingerprint(api.settings.base_url, api.settings.key)
+        self.jobs = VideoOrders(os.path.join(api.settings.data_dir, "jobs", scope))
         self.paid = PaidCalls()
         self._embedded: dict[str, tuple[list[list[float]], dict[str, Any]]] = {}
 
@@ -138,17 +96,21 @@ class Toolbox:
         use_responses = "chat_completions" not in endpoints and "responses" in endpoints
         key = fingerprint("chat", args, images)
 
-        def work() -> dict[str, Any]:
+        def work(stop: threading.Event) -> dict[str, Any]:
             path, body = _chat_request(args, model, prompt, images, use_responses)
             try:
-                reply = self.api.post_json(path, body)
+                reply = self.api.post_json(path, body, stop)
             except HttpFailure as exc:
-                if exc.code != "unsupported_endpoint" or use_responses:
+                if (
+                    exc.status not in (400, 404, 422)
+                    or exc.code != "unsupported_endpoint"
+                    or use_responses
+                ):
                     raise
                 path, body = _chat_request(args, model, prompt, images, True)
-                reply = self.api.post_json(path, body)
+                reply = self.api.post_json(path, body, stop)
             result = _read_chat(reply)
-            answer = result.pop("text")
+            answer = self.api.settings.redact(result.pop("text"))
             if plan or len(answer) > INLINE_CHARS:
                 target = plan or self.outputs.plan(None, stamp("chat"))
                 ext = target[2] if target[2] in ("md", "txt", "json") else "md"
@@ -158,7 +120,7 @@ class Toolbox:
                 answer = answer[:HEAD_CHARS]
             return {"text": answer, "details": result}
 
-        call.stage = f"waiting for {model}"
+        call.stage = self.api.settings.redact(f"waiting for {model}")
         done, reused = self.paid.run(key, work, call)
         details = dict(done["details"], note=REUSED) if reused else done["details"]
         return [text(done["text"] or "(The model returned no text.)"), text(details)]
@@ -192,8 +154,8 @@ class Toolbox:
         if args.get("speed") not in (None, 1):
             body["speed"] = args["speed"]
 
-        def work() -> dict[str, Any]:
-            raw = paid_bytes(self.api.post_json("/audio/speech", body), MAX_AUDIO)
+        def work(stop: threading.Event) -> dict[str, Any]:
+            raw = paid_bytes(self.api.post_json("/audio/speech", body, stop), MAX_AUDIO)
             mime = sniff(raw)
             if not mime.startswith("audio/"):
                 raise Unanswered("no audio came back")
@@ -215,10 +177,12 @@ class Toolbox:
         fields = {"model": args.get("model") or STT_MODEL}
         fields.update({k: args[k] for k in ("language", "prompt") if args.get(k)})
 
-        def work() -> dict[str, Any]:
+        def work(stop: threading.Event) -> dict[str, Any]:
             body, kind = multipart(fields, [("file", name, raw, mime)])
-            payload = paid_json(self.api.post_paid("/audio/transcriptions", body, kind))
-            words = str(payload.get("text") or "")
+            payload = paid_json(self.api.post_paid("/audio/transcriptions", body, kind, stop))
+            if not isinstance(payload.get("text"), str):
+                raise Unanswered("it had no transcript")
+            words = self.api.settings.redact(payload["text"])
             result: dict[str, Any] = {"model": fields["model"], "characters": len(words)}
             if "save_to" in args or len(words) > INLINE_CHARS:
                 ext = "md" if plan[2] == "md" else "txt"
@@ -265,23 +229,42 @@ class Toolbox:
             fields["output_format"] = chosen
         fields.update({k: args[k] for k in ("quality", "background", "n") if args.get(k)})
 
-        def work() -> dict[str, Any]:
+        def work(stop: threading.Event) -> dict[str, Any]:
             if sources:
                 files = [("image", name, raw, mime) for raw, name, mime in sources]
                 body, kind = multipart(fields, files)
-                reply = self.api.post_paid("/images/edits", body, kind)
+                reply = self.api.post_paid("/images/edits", body, kind, stop)
             else:
-                reply = self.api.post_json("/images/generations", fields)
+                reply = self.api.post_json("/images/generations", fields, stop)
             payload = paid_json(reply)
-            paths = [
-                self._save_image(item, plan)
+            items = [
+                item
                 for item in payload.get("data") or []
                 if isinstance(item, dict) and (item.get("b64_json") or item.get("url"))
             ]
+            paths: list[str] = []
+            problems: list[str] = []
+            for item in items:
+                try:
+                    paths.append(self._save_image(item, plan))
+                except (Unanswered, ToolError, OSError) as exc:
+                    problems.append(self.api.settings.redact(str(exc)))
             if not paths:
-                raise Unanswered("no picture came back")
-            result = {"saved_to": paths, "model": fields["model"]}
+                if len(problems) == 1 and "may already have been billed" in problems[0]:
+                    raise ToolError(problems[0])
+                detail = "; ".join(problems) if problems else "no picture came back"
+                raise Unanswered(detail)
+            result: dict[str, Any] = {"saved_to": paths, "model": fields["model"]}
             result["size"] = str(payload.get("size") or size)
+            wanted = int(fields.get("n") or 1)
+            if len(paths) != wanted or problems:
+                notes = []
+                if len(paths) != wanted:
+                    notes.append(f"Requested {wanted} pictures, received {len(paths)}.")
+                if problems:
+                    notes.append(f"Some items could not be saved: {'; '.join(problems)}.")
+                notes.append("Already billed; do not reorder the saved picture(s).")
+                result["warning"] = " ".join(notes)
             if isinstance(payload.get("usage"), dict):
                 result["usage"] = payload["usage"]
             return result
@@ -302,7 +285,10 @@ class Toolbox:
                 )
             except (binascii.Error, ValueError):
                 raise Unanswered("the picture was damaged") from None
-            return self.outputs.save(plan, raw, extension(sniff(raw), "png"))
+            mime = sniff(raw)
+            if not mime.startswith("image/"):
+                raise Unanswered("the result was not a picture")
+            return self.outputs.save(plan, raw, extension(mime))
         ext = plan[2] if plan[2] in ("png", "jpg", "jpeg", "webp") else "png"
         try:
             return self._download(str(item["url"]), plan, ext)
@@ -339,67 +325,60 @@ class Toolbox:
             "size": size,
         }
         key = fingerprint("video", fields, image[0] if image else b"")
-        if not args.get("new_take") and not self.paid.has(key):
-            self._refuse_second_order(key)
+        new_take = args.get("new_take") is True
         cost = self._video_cost(model, resolution, seconds)
+        redact = self.api.settings.redact
         about = {
-            "key": key, "model": model, "prompt": prompt[:200], "seconds": seconds,
+            "key": key, "model": redact(model), "prompt": redact(prompt)[:200], "seconds": seconds,
             "resolution": resolution, "aspect_ratio": ratio, "estimated_cost_usd": cost,
         }  # fmt: skip
-        pending = f"unconfirmed-{key[:12]}-{int(time.time())}"
 
-        def work() -> dict[str, Any]:
+        def work(stop: threading.Event) -> dict[str, Any]:
             # Written first: should this process die, the order can still be found.
-            self.jobs.save(pending, status="unconfirmed", **about)
+            pending = self.jobs.reserve(about, new_take)
             try:
                 if image:
                     files = [("input_reference", image[1], image[0], image[2])]
                     body, kind = multipart(fields, files)
-                    reply = self.api.post_paid("/videos", body, kind)
+                    reply = self.api.post_paid("/videos", body, kind, stop)
                 else:
-                    reply = self.api.post_json("/videos", fields)
+                    reply = self.api.post_json("/videos", fields, stop)
                 payload = paid_json(reply)
-            except Unanswered:
-                raise
             except HttpFailure as exc:
                 if not exc.maybe_billed:
                     self.jobs.remove(pending)
                 raise
-            except ToolError:
+            except NotBilled:
                 self.jobs.remove(pending)
                 raise
-            job_id = str(payload.get("id") or "").strip()
-            if not job_id:
-                raise Unanswered("it had no job ID")
-            job = self.jobs.save(job_id, status=str(payload.get("status") or "queued"), **about)
-            self.jobs.remove(pending)
-            return job
+            job_id = payload.get("id")
+            status = payload.get("status", "queued")
+            if not isinstance(job_id, str) or not self._valid_job_id(job_id):
+                raise Unanswered("it had no usable job ID")
+            if not isinstance(status, str) or status.lower() not in VIDEO_ACTIVE + VIDEO_DONE:
+                raise Unanswered(f"check job {job_id} with opengateway_video_status")
+            try:
+                return self.jobs.save(job_id, pending=pending, status=status.lower())
+            except (OSError, ToolError) as exc:
+                raise ToolError(
+                    f"Job {job_id} may already have been billed. Local recording failed; "
+                    "use this ID with opengateway_video_status. Do not reorder."
+                ) from exc
 
         call.stage = "ordering the video"
-        job, _ = self.paid.run(key, work, call)
+        job, _ = self.paid.run(fingerprint(key, new_take), work, call)
         return dict(
             _public(job),
             next="Rendering takes minutes. Call opengateway_video_status with this job_id; "
             "never start the same video again.",
         )
 
-    def _refuse_second_order(self, key: str) -> None:
-        for job in self.jobs.recent():
-            age = time.time() - float(job.get("created") or 0)
-            if job.get("key") != key or age > SAME_VIDEO_S or job.get("status") in VIDEO_OVER:
-                continue
-            minutes = max(1, int(age // 60))
-            if job["status"] == "unconfirmed":
-                raise ToolError(
-                    f"The same video was ordered {minutes} min ago and OpenGateway's answer never "
-                    "arrived, so it may have been billed. Tell the user; if they want it ordered "
-                    "again, pass new_take=true."
-                )
-            raise ToolError(
-                f"The same video was already ordered {minutes} min ago as job {job['id']}, so "
-                "nothing was ordered now. Fetch it with opengateway_video_status, or pass "
-                "new_take=true if the user wants a second, separately billed take."
-            )
+    def _valid_job_id(self, value: str) -> bool:
+        return (
+            bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,255}", value))
+            and not value.startswith("unconfirmed-")
+            and self.api.settings.key not in value
+        )
 
     def _video_cost(self, model: str, resolution: str, seconds: int) -> Optional[float]:
         pricing = self.api.find_model(model).get("pricing")
@@ -413,14 +392,16 @@ class Toolbox:
         return None
 
     def video_status(self, args: dict[str, Any], call: Call) -> Any:
+        self.api.headers()
         job_id = (args.get("job_id") or "").strip()
         if not job_id:
-            jobs = [_public(job) for job in self.jobs.recent()[:10]]
+            jobs = [_public(job) for job in self.jobs.recent()]
             return {"recent_jobs": jobs} if jobs else "No video has been ordered from here yet."
-        known = self.jobs.get(job_id) or {}
-        if known.get("status") == "unconfirmed":
+        if job_id.startswith("unconfirmed-"):
             raise ToolError("OpenGateway never confirmed this order, so it has no job to look up.")
-        self.api.headers()
+        if not self._valid_job_id(job_id):
+            raise ToolError("Invalid video job ID.")
+        known = self.jobs.get(job_id) or {}
         plan = self.outputs.plan(args.get("save_to"), stamp("video"))
         if known.get("file") and os.path.isfile(known["file"]):
             if args.get("save_to"):
@@ -431,6 +412,12 @@ class Toolbox:
         while True:
             job = self._read_job(path)
             status = str((job or {}).get("status") or "unknown").lower()
+            if job is not None and (
+                job.get("id", job_id) != job_id
+                or status not in VIDEO_ACTIVE + VIDEO_DONE + VIDEO_OVER
+                or (job.get("error") is not None and status not in VIDEO_OVER)
+            ):
+                raise ToolError("Invalid video status. Check the same job_id later; do not reorder.")
             call.stage = f"video is {status}"
             if status in VIDEO_DONE + VIDEO_OVER or time.monotonic() >= deadline:
                 break
@@ -486,6 +473,11 @@ class Toolbox:
             try:
                 saved = self._fetch_video_once(path, job, plan)
                 if saved:
+                    with open(saved, "rb") as stream:
+                        mime = sniff(stream.read(32))
+                    if mime != "video/mp4":
+                        os.unlink(saved)
+                        raise ToolError("Not an MP4. Check the same job_id later; do not reorder.")
                     return saved
             except (NoAnswer, NotSent) as exc:
                 trouble = str(exc)
@@ -531,10 +523,10 @@ class Toolbox:
         if frames:
             body["videos"] = [{"frames": frames, "fps": args.get("fps") or 1.0}]
 
-        def work() -> dict[str, Any]:
-            payload = paid_json(self.api.post_json("/decisions", body))
+        def work(stop: threading.Event) -> dict[str, Any]:
+            payload = paid_json(self.api.post_json("/decisions", body, stop))
             answers = payload.get("answers")
-            if not isinstance(answers, dict):
+            if not isinstance(answers, dict) or not questions.keys() <= answers.keys():
                 raise Unanswered("it had no answers")
             return {
                 "answers": {name: _answer(value) for name, value in answers.items()},
@@ -557,17 +549,17 @@ class Toolbox:
         plan = self.outputs.plan(args.get("save_to"), stamp("embeddings"))
         key = fingerprint("embed", args)
 
-        def work() -> dict[str, Any]:
+        def work(stop: threading.Event) -> dict[str, Any]:
             usage: dict[str, float] = {}
             if texts:
                 kind = args.get("input_type") or "document"
-                vectors = self._vectors(texts, kind, model, size, usage)
+                vectors = self._vectors(texts, kind, model, size, usage, stop)
                 rows = [{"index": i, "embedding": v} for i, v in enumerate(vectors)]
                 full = {"model": model, "input_type": kind, "data": rows, "usage": usage}
                 result: dict[str, Any] = {"count": len(vectors)}
             else:
-                asked = self._vectors([query], "query", model, size, usage)[0]
-                vectors = self._vectors(documents, "document", model, size, usage)
+                asked = self._vectors([query], "query", model, size, usage, stop)[0]
+                vectors = self._vectors(documents, "document", model, size, usage, stop)
                 ranking = sorted(
                     (
                         {"index": i, "score": round(_cosine(asked, v), 6), "text": d[:160]}
@@ -581,7 +573,7 @@ class Toolbox:
                 result = {"count": len(vectors), "ranking": ranking[:50]}
             result.update(model=model, dimensions=len(vectors[0]), usage=usage)
             if texts or "save_to" in args:
-                raw = json.dumps(full, ensure_ascii=False).encode("utf-8")
+                raw = self.api.settings.redact(json.dumps(full, ensure_ascii=False)).encode("utf-8")
                 result["saved_to"] = self.outputs.save(plan, raw, "json")
             return result
 
@@ -589,19 +581,20 @@ class Toolbox:
         return self._finish(key, work, call)
 
     def _vectors(
-        self, texts: list[str], kind: str, model: str, size: Any, usage: dict[str, float]
+        self, texts: list[str], kind: str, model: str, size: Any,
+        usage: dict[str, float], stop: threading.Event,
     ) -> list[list[float]]:
         vectors: list[list[float]] = []
         used: list[str] = []
         for start in range(0, len(texts), EMBED_BATCH):
             batch = texts[start : start + EMBED_BATCH]
-            body: dict[str, Any] = {"model": model, "input": batch, "extra": {"input_type": kind}}
+            body: dict[str, Any] = {"model": model, "input": batch, "input_type": kind}
             if size:
                 body["dimensions"] = size
             key = fingerprint(body)
             # Batches that were paid for survive a later batch's failure.
             if key not in self._embedded:
-                payload = paid_json(self.api.post_json("/embeddings", body))
+                payload = paid_json(self.api.post_json("/embeddings", body, stop))
                 try:
                     items = sorted(payload["data"], key=lambda item: int(item.get("index", 0)))
                     found = [[float(x) for x in item["embedding"]] for item in items]
@@ -745,11 +738,11 @@ def _read_chat(reply: Reply) -> dict[str, Any]:
                     ended = _read_chat_event(event, said, facts) or ended
     except NoAnswer as exc:
         trouble = str(exc)
-    if not ended:
+    if trouble or not ended or not (said or facts.get("finish")):
         found = "".join(said)
         lookup = facts.get("id") and f" opengateway_generation_cost with {facts['id']} shows it."
         parts = [f"The answer broke off ({trouble or 'the stream ended early'})."]
-        parts.append(f"What was produced is billed, and it was not asked again.{lookup or ''}")
+        parts.append(f"It may already have been billed, so it was not asked again.{lookup or ''}")
         if found:
             parts.append(f"Received so far:\n{found[:INLINE_CHARS]}")
         raise ToolError(" ".join(parts))
@@ -897,271 +890,3 @@ def _answer(value: Any) -> Any:
 def _cosine(a: list[float], b: list[float]) -> float:
     length = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(x * x for x in b))
     return sum(x * y for x, y in zip(a, b)) / length if length else 0.0
-
-
-# --- the list ----------------------------------------------------------------------------
-
-
-def build(box: Toolbox) -> list[Tool]:
-    image_options = {
-        "prompt": _string("What the picture should show, or what to change."),
-        "model": _string(
-            "Default sionic-ai/flux-3-image-klein, $0.010 per image on 2026-12-26. Others: "
-            "opengateway_models with use_for=image or image_edit."
-        ),
-        "size": _string("landscape (default), square, portrait, auto, or WIDTHxHEIGHT."),
-        "quality": _choice("Only some models use it.", "auto", "low", "medium", "high"),
-        "background": _choice("Only some models use it.", "auto", "transparent", "opaque"),
-        "format": _choice("File format, where the model lets you choose.", "png", "jpeg", "webp"),
-        "n": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 10,
-            "description": "How many pictures; each is billed. Default 1.",
-        },
-        "save_to": SAVE_TO,
-        "preview": PREVIEW,
-    }
-    question = {
-        "type": "object",
-        "properties": {
-            "id": _string("A short name of your own for the answer."),
-            "type": _choice("Kind of answer.", "yes_no", "choice", "score"),
-            "question": _string("What to judge about the content."),
-            "yes_means": _string("yes_no: what counts as yes. Optional."),
-            "no_means": _string("yes_no: what counts as no. Optional."),
-            "options": {
-                "type": "array",
-                "description": "choice: two or more options.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "name": _string("The option."),
-                        "description": _string("When it applies. Optional."),
-                    },
-                    "required": ["name"],
-                },
-            },
-            "levels": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "score: two to ten levels in words, from low to high.",
-            },
-        },
-        "required": ["id", "type", "question"],
-    }
-    return [
-        Tool(
-            "opengateway_chat",
-            "Ask a model",
-            "Send one prompt, with pictures if needed, to any language model on OpenGateway (GPT, "
-            "Claude, Gemini, DeepSeek, Qwen and more) and return its answer, tokens and cost. "
-            "BILLED per token to the user's OpenGateway balance. The model sees only what you "
-            "pass here, not this conversation.",
-            {
-                "prompt": _string("The whole request, including any context the model needs."),
-                "system": _string("Standing instructions for the model. Optional."),
-                "model": _string(
-                    f"Model ID as owner/name. Default {box.api.settings.chat_model}. "
-                    "opengateway_models with use_for=chat lists them with prices."
-                ),
-                "images": _strings("Absolute paths of pictures the model should see.", 1, 16),
-                "max_output_tokens": {"type": "integer", "minimum": 1, "description": "Optional."},
-                "temperature": {"type": "number", "minimum": 0, "maximum": 2},
-                "reasoning_effort": _choice(
-                    "For reasoning models; which values work depends on the model.",
-                    "none",
-                    "minimal",
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                ),  # fmt: skip
-                "json": {"type": "boolean", "description": "Ask for a JSON object as the answer."},
-                "save_to": SAVE_TO,
-            },
-            box.chat,
-            required=("prompt",),
-        ),
-        Tool(
-            "opengateway_text_to_speech",
-            "Text to speech",
-            "Turn text into a spoken audio file (TTS) and return its path. BILLED per character to "
-            "the user's OpenGateway balance: $10 per 1M characters on 2026-12-26.",
-            {
-                "text": _string("The words to speak."),
-                "voice": _string(
-                    "sohee, ryan, aiden, serena, vivian, dylan, eric, uncle_fu or ono_anna. "
-                    "Default: one that suits the text's language (sohee for Korean)."
-                ),
-                "language": _string("Such as Korean or English. Default Auto."),
-                "speed": {"type": "number", "minimum": 0.25, "maximum": 4},
-                "format": _choice("Default mp3.", "mp3", "wav", "opus", "flac"),
-                "model": _string(f"Default {TTS_MODEL}."),
-                "save_to": SAVE_TO,
-            },
-            box.speak,
-            required=("text",),
-        ),
-        Tool(
-            "opengateway_transcribe",
-            "Speech to text",
-            "Write down what is said in an audio or video file (STT), up to 100 MiB. BILLED per "
-            "minute to the user's OpenGateway balance: $0.002 per minute on 2026-12-26.",
-            {
-                "audio": _string(
-                    "Absolute path of the recording (mp3, m4a, wav, ogg, flac, mp4…)."
-                ),
-                "language": _string("Language code such as ko or en, if known."),
-                "prompt": _string("Names or terms that occur in it, to spell them right."),
-                "model": _string(f"Default {STT_MODEL}."),
-                "save_to": SAVE_TO,
-            },
-            box.transcribe,
-            required=("audio",),
-        ),
-        Tool(
-            "opengateway_generate_image",
-            "Generate an image",
-            "Create pictures from a description and save them; returns the file paths. BILLED per "
-            "image or token to the user's OpenGateway balance.",
-            image_options,
-            box.generate_image,
-            required=("prompt",),
-        ),
-        Tool(
-            "opengateway_edit_image",
-            "Edit images",
-            "Change existing pictures, or combine several, following a description. The originals "
-            "stay as they are; returns the new files' paths. BILLED per image or token to the "
-            "user's OpenGateway balance.",
-            dict(
-                images=_strings("Absolute paths of the pictures to work from.", 1, 16),
-                **image_options,
-            ),
-            box.edit_image,
-            required=("images", "prompt"),
-        ),
-        Tool(
-            "opengateway_start_video",
-            "Start a video",
-            "Order a video of 4 to 15 seconds from a description, or from a first picture. BILLED "
-            "per second to the user's OpenGateway balance; with MiniMax H3 on 2026-12-26 $0.038 at "
-            "480p, $0.08 at 768p, $0.13 at 2K, so 6 s at 768p cost about $0.48. Tell the user the "
-            "price first. Returns a job_id at once; fetch the file with opengateway_video_status.",
-            {
-                "prompt": _string("What happens in the video, including camera and mood."),
-                "image": _string("Absolute path of a picture to start from. Optional."),
-                "seconds": {
-                    "type": "integer",
-                    "minimum": 4,
-                    "maximum": 15,
-                    "description": "Length. Default 6.",
-                },
-                "aspect_ratio": _choice("Default 16:9.", *VIDEO_SIZES),
-                "resolution": _choice("Default 768p.", "480p", "768p", "2K"),
-                "model": _string(f"Default {VIDEO_MODEL}."),
-                "new_take": {
-                    "type": "boolean",
-                    "description": "Order the very same video once more, billed again. Only when "
-                    "the user asks for another take.",
-                },
-            },
-            box.start_video,
-            required=("prompt",),
-        ),
-        Tool(
-            "opengateway_video_status",
-            "Check or fetch a video",
-            "See how far an ordered video is and save it when it is finished; returns the file "
-            "path. FREE. Without job_id it lists the latest orders made from this computer.",
-            {
-                "job_id": _string("From opengateway_start_video."),
-                "wait_seconds": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 480,
-                    "description": "How long to wait here for it to finish. Default 45.",
-                },
-                "save_to": SAVE_TO,
-            },
-            box.video_status,
-            idempotent=True,
-        ),
-        Tool(
-            "opengateway_decide",
-            "Judge content",
-            "Get quick, structured judgments instead of prose: the probability of a yes, the best "
-            "of several options, or a score on a scale, for up to 64 questions at once about a "
-            "text, JSON, pictures or video frames. Good for sorting, moderation and routing. "
-            "BILLED per input token to the user's OpenGateway balance; very cheap.",
-            {
-                "content": _string("What is judged: text, or a JSON object or array as text."),
-                "questions": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 64,
-                    "items": question,
-                    "description": "The questions.",
-                },
-                "images": _strings("Absolute paths of pictures to judge.", 1, 8),
-                "video_frames": _strings("Absolute paths of frames, in order.", 1, 16),
-                "fps": {"type": "number", "description": "Frames per second. Default 1."},
-                "model": _string(
-                    f"Default {DECIDE_TEXT_MODEL}, or {DECIDE_IMAGE_MODEL} with pictures. "
-                    "openai/gpt-6-luna also answers these questions."
-                ),
-            },
-            box.decide,
-            required=("content", "questions"),
-        ),
-        Tool(
-            "opengateway_embed",
-            "Embed or rank texts",
-            "Turn texts into vectors saved as a JSON file, or rank documents by how well they "
-            "match a query. Strong for Korean. BILLED per token to the user's OpenGateway balance.",
-            {
-                "texts": _strings("Texts to embed; the vectors go to a file.", 1, 2048),
-                "query": _string("Ranking: what to look for."),
-                "documents": _strings("Ranking: the texts to rank.", 1, 2048),
-                "input_type": _choice("For texts. Default document.", "document", "query"),
-                "dimensions": {"type": "integer", "minimum": 1, "description": "2048 or 4096."},
-                "model": _string(f"Default {EMBED_MODEL}."),
-                "save_to": SAVE_TO,
-            },
-            box.embed,
-        ),
-        Tool(
-            "opengateway_credits",
-            "OpenGateway balance",
-            "Show the balance in US dollars, credits for single models and the key's spending "
-            "limits. FREE.",
-            {},
-            box.credits,
-            read_only=True,
-        ),
-        Tool(
-            "opengateway_models",
-            "Models and prices",
-            "List the models the user's key may use, with prices. FREE.",
-            {
-                "use_for": _choice("Only models for this job.", *ENDPOINTS),
-                "search": _string("Part of a model ID, such as claude or image."),
-                "whole_catalog": {
-                    "type": "boolean",
-                    "description": "Also list models this key may not use. Default false.",
-                },
-            },
-            box.list_models,
-            read_only=True,
-        ),
-        Tool(
-            "opengateway_generation_cost",
-            "Cost of one answer",
-            "Look up what one opengateway_chat answer really cost, by the id it returned. FREE.",
-            {"generation_id": _string("The id from opengateway_chat.")},
-            box.generation_cost,
-            required=("generation_id",),
-            read_only=True,
-        ),
-    ]
