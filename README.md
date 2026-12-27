@@ -2,6 +2,8 @@
 
 [OpenGateway](https://opengateway.ai/) 키 하나로 다른 모델에게 묻기, 음성 만들기와 받아쓰기, 이미지, 영상, 디시전, 임베딩, 잔액 조회까지 하는 MCP 서버예요. Antigravity 플러그인으로 바로 설치되고, stdio MCP를 쓰는 다른 앱에서도 돼요.
 
+> OpenGateway 소개: https://opengateway.ai/?ref=EY8ZB6QM — 이 링크는 추천(레퍼럴) 링크예요. 내 쉐어는 0%이고, 레퍼러가 100% 가져가는 코드예요.
+
 - 내 컴퓨터에서만 돌아요. 따로 띄워 두거나 올려 둘 서버가 없어요.
 - Python 3.9 이상만 있으면 되고, 더 설치하는 패키지가 없어요.
 - OpenGateway의 공식 제품이 아니에요.
