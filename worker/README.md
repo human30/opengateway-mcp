@@ -6,7 +6,7 @@ the caller's own key (`Authorization: Bearer <key>` or `X-OpenGateway-Key`),
 and keyless tool calls are rejected. Media goes in as base64 data URLs and
 results come back inline.
 
-Tool definitions in `src/tools.json` are generated from the Python server's
+Tool definitions in `src/tools.js` are generated from the Python server's
 schemas (`scripts/opengateway_mcp/schemas.py`, minus `save_to`/`preview`);
 regenerate after changing schemas. Handlers in `src/index.js` mirror
 `scripts/opengateway_mcp/tools.py` against the same upstream API.

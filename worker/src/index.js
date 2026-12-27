@@ -3,9 +3,9 @@
 // caller's own key (Authorization: Bearer, or X-OpenGateway-Key); keyless
 // tool calls are rejected and nothing is billed to the host. Keys are used
 // only for that request's upstream call to apis.opengateway.ai, never logged
-// or stored. Tool definitions come from tools.json, generated from the
+// or stored. Tool definitions come from tools.js, generated from the
 // Python server's schemas (scripts/opengateway_mcp/schemas.py).
-import TOOLS from "./tools.json" with { type: "json" };
+import TOOLS from "./tools.js";
 
 const BASE = "https://apis.opengateway.ai/v1";
 const VERSION = "0.1.0";
