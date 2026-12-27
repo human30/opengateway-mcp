@@ -5,6 +5,3 @@ workers_dev = true
 
 # Public hosted endpoint. Bring-your-own-key: this Worker holds no
 # OpenGateway key and needs no secrets or bindings.
-[[routes]]
-pattern = "og-mcp.iyn.one"
-custom_domain = true

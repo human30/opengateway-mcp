@@ -94,7 +94,7 @@ Many apps only wait 60 seconds for a single tool, so if there's a timeout settin
 
 ## Hosted endpoint (bring your own key)
 
-A public instance runs at `https://og-mcp.iyn.one/mcp` as a Cloudflare Worker
+A public instance runs at `https://og-mcp.vamp.workers.dev/mcp` as a Cloudflare Worker
 (Streamable HTTP, source in `worker/`). No home server is involved. It holds **no
 OpenGateway key of its own**: send your own key with every request, and everything is
 billed to that key's balance. Tool calls without a key are rejected; discovery
@@ -104,7 +104,7 @@ billed to that key's balance. Tool calls without a key are rejected; discovery
 {
   "mcpServers": {
     "opengateway": {
-      "url": "https://og-mcp.iyn.one/mcp",
+      "url": "https://og-mcp.vamp.workers.dev/mcp",
       "headers": { "Authorization": "Bearer 여기에 키" }
     }
   }

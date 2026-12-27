@@ -108,7 +108,7 @@ class HostedApp:
         self.limiter = _RateLimiter()
         self._ip_slots: dict[str, threading.BoundedSemaphore] = {}
         self._discovery: Optional[Toolbox] = None
-        hosts = self.env.get("OPENGATEWAY_HTTP_HOSTS", "og-mcp.iyn.one,127.0.0.1,localhost")
+        hosts = self.env.get("OPENGATEWAY_HTTP_HOSTS", "og-mcp.vamp.workers.dev,127.0.0.1,localhost")
         self.allowed_hosts = {h.strip().lower() for h in hosts.split(",") if h.strip()}
 
     def toolbox(self, key: str) -> Toolbox:

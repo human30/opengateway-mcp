@@ -94,7 +94,7 @@ stdio MCP를 지원하는 앱이면 이렇게 넣어요.
 
 ## 호스팅 엔드포인트 (내 키 가져오기)
 
-공개 인스턴스가 `https://og-mcp.iyn.one/mcp`에서 Cloudflare Worker로 돌아요
+공개 인스턴스가 `https://og-mcp.vamp.workers.dev/mcp`에서 Cloudflare Worker로 돌아요
 (Streamable HTTP, 소스는 `worker/`). 집 서버는 안 거쳐요. 이 서버는
 **자기 OpenGateway 키를 갖고 있지 않아요.** 요청마다 자기 키를 보내면 그 키의 잔액에서
 나가죠. 키 없는 도구 호출은 거절되고, 탐색(`initialize`, `tools/list`)은 키 없이 돼요.
@@ -103,7 +103,7 @@ stdio MCP를 지원하는 앱이면 이렇게 넣어요.
 {
   "mcpServers": {
     "opengateway": {
-      "url": "https://og-mcp.iyn.one/mcp",
+      "url": "https://og-mcp.vamp.workers.dev/mcp",
       "headers": { "Authorization": "Bearer 여기에 키" }
     }
   }
