@@ -231,7 +231,7 @@ def _check_public(url: str, trusted_origin: str) -> None:
     if (parsed.scheme, parsed.netloc) == (trusted.scheme, trusted.netloc):
         return
     host = parsed.hostname or ""
-    if parsed.scheme != "https" or not host or parsed.port not in (None, 443):
+    if parsed.scheme != "https" or not host:
         raise ToolError("The result points to an address that is not https, so it was not opened.")
     try:
         found = {str(info[4][0]) for info in socket.getaddrinfo(host, None)}
@@ -239,6 +239,8 @@ def _check_public(url: str, trusted_origin: str) -> None:
         raise NoAnswer("the file server's name could not be found") from None
     if not all(_is_public(ip) for ip in found):
         raise ToolError("The result points into a private network, so it was not opened.")
+    if parsed.port not in (None, 443):
+        raise ToolError("The result points to an address that is not https, so it was not opened.")
 
 
 def _is_public(ip: str) -> bool:
