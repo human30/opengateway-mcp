@@ -900,9 +900,14 @@ token only, and every call is billed to that key. Revoke the key at OpenGateway 
       }});
     }
     if (request.method !== "POST") return oauthError(405, "invalid_request", "Use GET or POST.");
-    const originHeader = request.headers.get("Origin");
-    if (originHeader && originHeader !== origin)
-      return oauthError(403, "invalid_request", "Origin not allowed.");
+    // No Origin check here: /authorize is a browser-facing OAuth endpoint.
+    // Clients such as Gemini web may embed it (opaque "null" Origin) or
+    // otherwise send a non-self Origin on the form POST, and rejecting
+    // those breaks the flow. CSRF is bounded by the sealed form token
+    // below plus PKCE + state + exact redirect_uri matching: a forged
+    // POST can only mint a code for the attacker's own key/challenge,
+    // which the real client will not exchange. /mcp keeps its Origin
+    // check (DNS-rebinding protection for the MCP endpoint itself).
     const csrf = await unseal(env, get("csrf"));
     if (!csrf || csrf.typ !== "csrf" ||
         csrf.bind !== await sha256(clientId + "\n" + redirectUri + "\n" + get("code_challenge")))

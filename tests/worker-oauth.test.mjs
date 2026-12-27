@@ -34,6 +34,20 @@ r = await mcp({Authorization:"Bearer sk-raw-header-key-123"}); console.log("head
 r = await mcp({Authorization:"Bearer "+tok.access_token.slice(0,-3)+"AAA"}); console.log("tampered", r.status);
 r = await call("/token", {method:"POST", headers:{"content-type":"application/x-www-form-urlencoded"}, body: new URLSearchParams({grant_type:"refresh_token",refresh_token:tok.refresh_token,client_id:reg.client_id})});
 console.log("refresh", r.status, !!(await r.json()).access_token);
+// Origin cases: authorize page + form POST must work from browser
+// contexts (Gemini web embed sends Origin: null or its own origin);
+// /mcp must still reject cross-origin browser calls.
+for (const origin of ["https://gemini.google.com", "null", base]) {
+  r = await call(authUrl, {headers: {Origin: origin, Referer: "https://gemini.google.com/"}});
+  const page = await r.text();
+  const csrf2 = page.match(/name="csrf" value="([^"]+)"/)?.[1];
+  console.log("authorize GET Origin", origin, r.status, !!csrf2);
+  const form2 = new URLSearchParams({...Object.fromEntries(form), csrf: csrf2});
+  r = await call("/authorize", {method:"POST", headers:{"content-type":"application/x-www-form-urlencoded", Origin: origin}, body: form2});
+  console.log("authorize POST Origin", origin, r.status, !!r.headers.get("location"));
+}
+r = await mcp({Origin: "https://evil.example", Authorization: "Bearer " + tok.access_token});
+console.log("mcp cross-origin blocked", r.status);
 // open redirect attempt
 r = await call(`/authorize?response_type=code&client_id=${encodeURIComponent(reg.client_id)}&redirect_uri=${encodeURIComponent("https://evil.example/cb")}&code_challenge=${challenge}&code_challenge_method=S256`);
 console.log("open redirect blocked", r.status);
