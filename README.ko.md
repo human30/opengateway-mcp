@@ -6,7 +6,8 @@
 
 > OpenGateway 소개: https://opengateway.ai/?ref=EY8ZB6QM — 이 링크는 추천(레퍼럴) 링크예요. 내 쉐어는 0%이고, 레퍼러가 100% 가져가는 코드예요.
 
-- 내 컴퓨터에서만 돌아요. 따로 띄워 두거나 올려 둘 서버가 없어요.
+- 로컬에서는 내 컴퓨터에서 stdio로만 돌아요. 내 키를 가져오는 공개 호스팅
+  엔드포인트도 있어요(아래 참고). 그 서버는 자기 키를 갖고 있지 않아요.
 - Python 3.9 이상만 있으면 되고, 더 설치하는 패키지가 없어요.
 - OpenGateway의 공식 제품이 아니에요.
 
@@ -90,6 +91,39 @@ stdio MCP를 지원하는 앱이면 이렇게 넣어요.
 | `OPENGATEWAY_OUTPUT_DIR` | 결과를 저장할 폴더. 기본은 `~/.opengateway-mcp/outputs`. |
 | `OPENGATEWAY_CHAT_MODEL`, `OPENGATEWAY_IMAGE_MODEL` | 기본 모델. |
 | `OPENGATEWAY_BASE_URL` | 다른 주소를 쓸 때만. |
+
+## 호스팅 엔드포인트 (내 키 가져오기)
+
+공개 인스턴스가 `https://og-mcp.iyn.one/mcp`에서 Cloudflare Worker로 돌아요
+(Streamable HTTP, 소스는 `worker/`). 집 서버는 안 거쳐요. 이 서버는
+**자기 OpenGateway 키를 갖고 있지 않아요.** 요청마다 자기 키를 보내면 그 키의 잔액에서
+나가죠. 키 없는 도구 호출은 거절되고, 탐색(`initialize`, `tools/list`)은 키 없이 돼요.
+
+```json
+{
+  "mcpServers": {
+    "opengateway": {
+      "url": "https://og-mcp.iyn.one/mcp",
+      "headers": { "Authorization": "Bearer 여기에 키" }
+    }
+  }
+}
+```
+
+Bearer 헤더 대신 `X-OpenGateway-Key: <키>`도 돼요. 키는 메모리에만 있고 로그나 파일에
+남지 않으며, `apis.opengateway.ai`에만 보내요. 호스팅 서버에서는 파일 경로가 없어요.
+미디어는 base64 data URL로 넣고 결과(글, 음성, 이미지, 영상, 임베딩)는 인라인으로
+돌아오니 `save_to`는 쓸 수 없어요. IP별 속도 제한이 있어요.
+
+직접 호스팅하려면 `worker/`를 Wrangler로 배포하거나, Python 서버를 같은 방식으로
+돌리세요:
+
+```bash
+python3 scripts/server.py --http --host 127.0.0.1 --port 8317
+```
+
+호스팅 모드는 환경의 `OPENGATEWAY_API_KEY`와 `OPENGATEWAY_BASE_URL`을 무시하니 서버
+환경에 남은 키가 쓰이는 일은 없어요. 로컬 stdio 사용은 그대로예요.
 
 ## 코드
 

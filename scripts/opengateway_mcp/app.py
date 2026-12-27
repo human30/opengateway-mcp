@@ -39,3 +39,21 @@ def main() -> None:
         server.run()
     except KeyboardInterrupt:
         pass
+
+
+def main_http(argv=None) -> None:
+    """Hosted mode: Streamable HTTP, bring-your-own-key, no server key."""
+    import argparse
+
+    from .mcp_http import serve
+
+    parser = argparse.ArgumentParser(description="OpenGateway MCP, hosted (BYOK) over HTTP")
+    parser.add_argument("--http", action="store_true", help="serve HTTP instead of stdio")
+    parser.add_argument("--host", default=os.environ.get("OPENGATEWAY_HTTP_HOST", "127.0.0.1"))
+    parser.add_argument(
+        "--port", type=int, default=int(os.environ.get("OPENGATEWAY_HTTP_PORT", "8317"))
+    )
+    args = parser.parse_args(argv)
+    env = dict(os.environ)
+    env.pop("OPENGATEWAY_API_KEY", None)  # hosted mode never uses a server-side key
+    serve(args.host, args.port, env)

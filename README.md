@@ -6,7 +6,8 @@ An MCP server that, with a single [OpenGateway](https://opengateway.ai/) key, le
 
 > About OpenGateway: https://opengateway.ai/?ref=EY8ZB6QM — this is a referral link. My share is 0%, and the referrer takes 100% with this code.
 
-- It runs only on your own computer. There is no server to keep running or host anywhere.
+- Locally it runs only on your own computer over stdio. There is also a public hosted
+  endpoint where you bring your own key (see below); it holds no key of its own.
 - All you need is Python 3.9 or later; no additional packages to install.
 - This is not an official OpenGateway product.
 
@@ -90,6 +91,42 @@ Many apps only wait 60 seconds for a single tool, so if there's a timeout settin
 | `OPENGATEWAY_OUTPUT_DIR` | Folder where results are saved. Default is `~/.opengateway-mcp/outputs`. |
 | `OPENGATEWAY_CHAT_MODEL`, `OPENGATEWAY_IMAGE_MODEL` | Default models. |
 | `OPENGATEWAY_BASE_URL` | Only when using a different address. |
+
+## Hosted endpoint (bring your own key)
+
+A public instance runs at `https://og-mcp.iyn.one/mcp` as a Cloudflare Worker
+(Streamable HTTP, source in `worker/`). No home server is involved. It holds **no
+OpenGateway key of its own**: send your own key with every request, and everything is
+billed to that key's balance. Tool calls without a key are rejected; discovery
+(`initialize`, `tools/list`) works without one.
+
+```json
+{
+  "mcpServers": {
+    "opengateway": {
+      "url": "https://og-mcp.iyn.one/mcp",
+      "headers": { "Authorization": "Bearer 여기에 키" }
+    }
+  }
+}
+```
+
+`X-OpenGateway-Key: <key>` works instead of the Bearer header. Keys are kept only in
+memory, never logged or saved, and are sent only to `apis.opengateway.ai`. On the hosted
+server there are no file paths: media goes in as base64 data URLs and results (text,
+audio, images, video, embeddings) come back inline, so `save_to` is not available.
+Requests are rate-limited per IP.
+
+To host your own instance, deploy `worker/` with Wrangler, or run the Python
+server the same way:
+
+```bash
+python3 scripts/server.py --http --host 127.0.0.1 --port 8317
+```
+
+Hosted mode ignores `OPENGATEWAY_API_KEY` and `OPENGATEWAY_BASE_URL` from the
+environment, so a key left in the server's env is never spent. Local stdio use
+is unchanged.
 
 ## Code
 

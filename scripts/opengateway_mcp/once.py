@@ -43,6 +43,11 @@ class PaidCalls:
         self._entries: dict[str, _Entry] = {}
         self._lock = threading.Lock()
 
+    def busy(self) -> bool:
+        """True while a paid result is in flight or kept for a retry."""
+        with self._lock:
+            return bool(self._entries)
+
     def run(
         self, key: str, work: Callable[[threading.Event], Any], call: Call
     ) -> tuple[Any, bool]:

@@ -84,10 +84,32 @@ class Toolbox:
         self.paid = PaidCalls()
         self._embedded: dict[str, tuple[list[list[float]], dict[str, Any]]] = {}
 
+    @property
+    def hosted(self) -> bool:
+        return bool(getattr(self.api.settings, "hosted", False))
+
+    def _guard_hosted(self, args: dict[str, Any], *ref_groups: Any) -> None:
+        """Hosted mode: no server-side file paths in or out, data URLs only."""
+        if not self.hosted:
+            return
+        if args.get("save_to"):
+            raise ToolError(
+                "save_to is not available on the hosted server; results come back inline."
+            )
+        for group in ref_groups:
+            refs = group if isinstance(group, list) else [group]
+            for ref in refs:
+                if ref and not str(ref).strip().lower().startswith("data:"):
+                    raise ToolError(
+                        "On the hosted server, pass media as a base64 data URL; "
+                        "server file paths are not read."
+                    )
+
     # -- chat --------------------------------------------------------------------------
 
     def chat(self, args: dict[str, Any], call: Call) -> Any:
         prompt = _required_text(args, "prompt")
+        self._guard_hosted(args, args.get("images") or [])
         model = args.get("model") or self.api.settings.chat_model
         images = self._data_urls(args.get("images") or [])
         self.api.headers()  # Stops here when there is no key.
@@ -111,6 +133,11 @@ class Toolbox:
                 reply = self.api.post_json(path, body, stop)
             result = _read_chat(reply)
             answer = self.api.settings.redact(result.pop("text"))
+            if self.hosted:
+                if len(answer) > 1_000_000:
+                    result["note"] = f"{len(answer)} characters; truncated at 1000000 here."
+                    answer = answer[:1_000_000]
+                return {"text": answer, "details": result}
             if plan or len(answer) > INLINE_CHARS:
                 target = plan or self.outputs.plan(None, stamp("chat"))
                 ext = target[2] if target[2] in ("md", "txt", "json") else "md"
@@ -140,10 +167,11 @@ class Toolbox:
 
     def speak(self, args: dict[str, Any], call: Call) -> Any:
         words = _required_text(args, "text")
+        self._guard_hosted(args)
         self.api.headers()
-        plan = self.outputs.plan(args.get("save_to"), stamp("speech"))
+        plan = None if self.hosted else self.outputs.plan(args.get("save_to"), stamp("speech"))
         formats = {"mp3": "mp3", "wav": "wav", "flac": "flac", "opus": "opus", "ogg": "opus"}
-        chosen = args.get("format") or formats.get(plan[2] or "", "mp3")
+        chosen = args.get("format") or formats.get((plan[2] if plan else None) or "", "mp3")
         body: dict[str, Any] = {
             "model": args.get("model") or TTS_MODEL,
             "voice": args.get("voice") or _voice_for(words),
@@ -159,18 +187,34 @@ class Toolbox:
             mime = sniff(raw)
             if not mime.startswith("audio/"):
                 raise Unanswered("no audio came back")
-            ext = "opus" if plan[2] == "opus" else extension(mime)
-            return {
-                "saved_to": self.outputs.save(plan, raw, ext),
+            ext = "opus" if plan and plan[2] == "opus" else extension(mime)
+            result = {
                 "model": body["model"],
                 "voice": body["voice"],
                 "characters": len(words),
             }
+            if self.hosted:
+                result["_audio"] = (base64.b64encode(raw).decode("ascii"), mime)
+            else:
+                result["saved_to"] = self.outputs.save(plan, raw, ext)
+            return result
 
         call.stage = "making speech"
-        return self._finish(fingerprint("speech", body, args.get("save_to")), work, call)
+        key = fingerprint("speech", body, args.get("save_to"))
+        if not self.hosted:
+            return self._finish(key, work, call)
+        done, reused = self.paid.run(key, work, call)
+        done = dict(done)
+        data, mime = done.pop("_audio")
+        if reused:
+            done["note"] = REUSED
+        return [
+            {"type": "audio", "data": data, "mimeType": mime},
+            text(done),
+        ]
 
     def transcribe(self, args: dict[str, Any], call: Call) -> Any:
+        self._guard_hosted(args, args.get("audio"))
         self.api.headers()
         raw, name, mime = load_media(args["audio"], ("audio/", "video/"), MAX_AUDIO)
         plan = self.outputs.plan(args.get("save_to"), stamp("transcript"))
@@ -184,6 +228,9 @@ class Toolbox:
                 raise Unanswered("it had no transcript")
             words = self.api.settings.redact(payload["text"])
             result: dict[str, Any] = {"model": fields["model"], "characters": len(words)}
+            if self.hosted:
+                result["text"] = words
+                return result
             if "save_to" in args or len(words) > INLINE_CHARS:
                 ext = "md" if plan[2] == "md" else "txt"
                 result["saved_to"] = self.outputs.save(plan, words.encode("utf-8"), ext)
@@ -203,6 +250,7 @@ class Toolbox:
         return self._image(args, [], call)
 
     def edit_image(self, args: dict[str, Any], call: Call) -> Any:
+        self._guard_hosted(args, args.get("images") or [])
         images = [load_media(ref, ("image/",), MAX_IMAGE) for ref in args["images"]]
         if sum(len(raw) for raw, _, _ in images) > MAX_IMAGES_TOTAL:
             raise ToolError("All images together may be at most 32 MiB.")
@@ -212,18 +260,20 @@ class Toolbox:
         self, args: dict[str, Any], sources: list[tuple[bytes, str, str]], call: Call
     ) -> Any:
         prompt = _required_text(args, "prompt")
+        self._guard_hosted(args)
         self.api.headers()
         size = args.get("size") or "landscape"
         size = IMAGE_SIZES.get(size, size)
         if size != "auto" and not re.fullmatch(r"\d{2,5}x\d{2,5}", size):
             raise ToolError("size must be landscape, square, portrait, auto or WIDTHxHEIGHT.")
-        plan = self.outputs.plan(args.get("save_to"), stamp("image"))
+        plan = None if self.hosted else self.outputs.plan(args.get("save_to"), stamp("image"))
         fields: dict[str, Any] = {
             "model": args.get("model") or self.api.settings.image_model,
             "prompt": prompt,
             "size": size,
         }
-        asked = {"jpg": "jpeg"}.get(plan[2] or "", plan[2])
+        asked_ext = plan[2] if plan else None
+        asked = {"jpg": "jpeg"}.get(asked_ext or "", asked_ext)
         chosen = args.get("format") or (asked if asked in ("png", "jpeg", "webp") else None)
         if chosen:
             fields["output_format"] = chosen
@@ -243,24 +293,34 @@ class Toolbox:
                 if isinstance(item, dict) and (item.get("b64_json") or item.get("url"))
             ]
             paths: list[str] = []
+            blobs: list[tuple[str, str]] = []
             problems: list[str] = []
             for item in items:
                 try:
-                    paths.append(self._save_image(item, plan))
+                    if self.hosted:
+                        raw, mime = self._image_bytes(item)
+                        blobs.append((base64.b64encode(raw).decode("ascii"), mime))
+                    else:
+                        paths.append(self._save_image(item, plan))
                 except (Unanswered, ToolError, OSError) as exc:
                     problems.append(self.api.settings.redact(str(exc)))
-            if not paths:
+            got = len(blobs) if self.hosted else len(paths)
+            if not got:
                 if len(problems) == 1 and "may already have been billed" in problems[0]:
                     raise ToolError(problems[0])
                 detail = "; ".join(problems) if problems else "no picture came back"
                 raise Unanswered(detail)
-            result: dict[str, Any] = {"saved_to": paths, "model": fields["model"]}
+            result: dict[str, Any] = {"model": fields["model"]}
+            if self.hosted:
+                result["_images"] = blobs
+            else:
+                result["saved_to"] = paths
             result["size"] = str(payload.get("size") or size)
             wanted = int(fields.get("n") or 1)
-            if len(paths) != wanted or problems:
+            if got != wanted or problems:
                 notes = []
-                if len(paths) != wanted:
-                    notes.append(f"Requested {wanted} pictures, received {len(paths)}.")
+                if got != wanted:
+                    notes.append(f"Requested {wanted} pictures, received {got}.")
                 if problems:
                     notes.append(f"Some items could not be saved: {'; '.join(problems)}.")
                 notes.append("Already billed; do not reorder the saved picture(s).")
@@ -270,15 +330,55 @@ class Toolbox:
             return result
 
         call.stage = "making the picture"
-        blobs = [raw for raw, _, _ in sources]
-        key = fingerprint("image", fields, args.get("save_to"), *blobs)
+        source_blobs = [raw for raw, _, _ in sources]
+        key = fingerprint("image", fields, args.get("save_to"), *source_blobs)
+        if self.hosted:
+            done, reused = self.paid.run(key, work, call)
+            done = dict(done)
+            images = done.pop("_images")
+            if reused:
+                done["note"] = REUSED
+            return [
+                {"type": "image", "data": data, "mimeType": mime} for data, mime in images
+            ] + [text(done)]
         content = self._finish(key, work, call)
         if args.get("preview"):
             content += _previews(json.loads(content[0]["text"])["saved_to"])
         return content
 
+    def _image_bytes(self, item: dict[str, Any]) -> tuple[bytes, str]:
+        if item.get("b64_json"):
+            if len(str(item["b64_json"])) > MAX_IMAGE * 4 // 3 + 1024:
+                raise Unanswered("the picture was too large")
+            try:
+                raw = base64.b64decode(
+                    str(item["b64_json"]).partition("base64,")[2] or item["b64_json"]
+                )
+            except (binascii.Error, ValueError):
+                raise Unanswered("the picture was damaged") from None
+            mime = sniff(raw)
+            if not mime.startswith("image/"):
+                raise Unanswered("the result was not a picture")
+            return raw, mime
+        plan = self.outputs.plan(None, stamp("image"))
+        try:
+            path = self._download(str(item["url"]), plan, "png", MAX_IMAGE)
+        except (NoAnswer, NotSent) as exc:
+            raise Unanswered(str(exc)) from None
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read(MAX_IMAGE + 1)
+        finally:
+            os.unlink(path)
+        mime = sniff(raw)
+        if not mime.startswith("image/") or len(raw) > MAX_IMAGE:
+            raise Unanswered("the result was not a usable picture")
+        return raw, mime
+
     def _save_image(self, item: dict[str, Any], plan: tuple[str, str, Optional[str]]) -> str:
         if item.get("b64_json"):
+            if len(str(item["b64_json"])) > MAX_IMAGE * 4 // 3 + 1024:
+                raise Unanswered("the picture was too large")
             try:
                 raw = base64.b64decode(
                     str(item["b64_json"]).partition("base64,")[2] or item["b64_json"]
@@ -295,13 +395,16 @@ class Toolbox:
         except (NoAnswer, NotSent) as exc:
             raise Unanswered(str(exc)) from None
 
-    def _download(self, url: str, plan: tuple[str, str, Optional[str]], ext: str) -> str:
+    def _download(
+        self, url: str, plan: tuple[str, str, Optional[str]], ext: str,
+        max_bytes: int = MAX_VIDEO,
+    ) -> str:
         return download(
             url,
             lambda: self.outputs.open_new(plan[0], plan[1], ext),
             trusted_origin=self.api.settings.base_url,
             timeout=120.0,
-            max_bytes=MAX_VIDEO,
+            max_bytes=max_bytes,
         )
 
     def _finish(self, key: str, work: Any, call: Call) -> list[dict[str, Any]]:
@@ -311,6 +414,7 @@ class Toolbox:
     # -- video -------------------------------------------------------------------------
 
     def start_video(self, args: dict[str, Any], call: Call) -> Any:
+        self._guard_hosted(args, args.get("image"))
         prompt = _required_text(args, "prompt")
         self.api.headers()
         ratio, resolution = args.get("aspect_ratio") or "16:9", args.get("resolution") or "768p"
@@ -392,10 +496,11 @@ class Toolbox:
         return None
 
     def video_status(self, args: dict[str, Any], call: Call) -> Any:
+        self._guard_hosted(args)
         self.api.headers()
         job_id = (args.get("job_id") or "").strip()
         if not job_id:
-            jobs = [_public(job) for job in self.jobs.recent()]
+            jobs = [self._public_hosted(job) for job in self.jobs.recent()]
             return {"recent_jobs": jobs} if jobs else "No video has been ordered from here yet."
         if job_id.startswith("unconfirmed-"):
             raise ToolError("OpenGateway never confirmed this order, so it has no job to look up.")
@@ -404,6 +509,8 @@ class Toolbox:
         known = self.jobs.get(job_id) or {}
         plan = self.outputs.plan(args.get("save_to"), stamp("video"))
         if known.get("file") and os.path.isfile(known["file"]):
+            if self.hosted:
+                return self._video_blob(known["file"], known)
             if args.get("save_to"):
                 return dict(_public(known), saved_to=self._copy(known["file"], plan))
             return _public(known)
@@ -431,13 +538,43 @@ class Toolbox:
             raise ToolError(f"The video job ended as {status}: {reason or 'no reason given'}.")
         if status not in VIDEO_DONE:
             known = self.jobs.save(job_id, status=status)
-            result = _public(known)
+            result = self._public_hosted(known)
             if job.get("progress") is not None:
                 result["progress"] = job["progress"]
             result["next"] = "Still rendering. Ask again in a minute; don't start it again."
             return result
         saved = self._fetch_video(path, job, plan, call)
-        return _public(self.jobs.save(job_id, status=status, file=saved))
+        record = self.jobs.save(job_id, status=status, file=saved)
+        if self.hosted:
+            return self._video_blob(saved, record)
+        return _public(record)
+
+    def _public_hosted(self, job: dict[str, Any]) -> dict[str, Any]:
+        public = _public(job)
+        if self.hosted:
+            public.pop("saved_to", None)
+        return public
+
+    def _video_blob(self, path: str, record: dict[str, Any]) -> Any:
+        cap = 64 * MIB
+        if os.path.getsize(path) > cap:
+            raise ToolError(
+                "The finished video is larger than the hosted inline limit (64 MiB); "
+                "fetch it with the local server and the same key and job_id."
+            )
+        with open(path, "rb") as handle:
+            raw = handle.read(cap + 1)
+        return [
+            {
+                "type": "resource",
+                "resource": {
+                    "uri": f"opengateway://video/{record.get('job_id', 'result')}.mp4",
+                    "mimeType": "video/mp4",
+                    "blob": base64.b64encode(raw).decode("ascii"),
+                },
+            },
+            text(self._public_hosted(record)),
+        ]
 
     def _copy(self, source: str, plan: tuple[str, str, Optional[str]]) -> str:
         handle, path = self.outputs.open_new(plan[0], plan[1], "mp4")
@@ -507,6 +644,7 @@ class Toolbox:
     # -- judgments and vectors ---------------------------------------------------------
 
     def decide(self, args: dict[str, Any], call: Call) -> Any:
+        self._guard_hosted(args, args.get("images") or [], args.get("video_frames") or [])
         state = _structured(_required_text(args, "content"))
         questions = _questions(args["questions"])
         self.api.headers()
@@ -538,6 +676,7 @@ class Toolbox:
         return self._finish(fingerprint("decide", body), work, call)
 
     def embed(self, args: dict[str, Any], call: Call) -> Any:
+        self._guard_hosted(args)
         texts, query, documents = args.get("texts"), args.get("query"), args.get("documents")
         if texts and (query or documents):
             raise ToolError("Give either texts, or query with documents, not both.")
@@ -572,7 +711,11 @@ class Toolbox:
                 full.update(ranking=ranking, usage=usage)
                 result = {"count": len(vectors), "ranking": ranking[:50]}
             result.update(model=model, dimensions=len(vectors[0]), usage=usage)
-            if texts or "save_to" in args:
+            if self.hosted:
+                result["data"] = full["data"]
+                if not texts:
+                    result["query_embedding"] = full["query_embedding"]
+            elif texts or "save_to" in args:
                 raw = self.api.settings.redact(json.dumps(full, ensure_ascii=False)).encode("utf-8")
                 result["saved_to"] = self.outputs.save(plan, raw, "json")
             return result

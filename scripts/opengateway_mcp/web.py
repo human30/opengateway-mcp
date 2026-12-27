@@ -58,9 +58,17 @@ _opener: Optional[urllib.request.OpenerDirector] = None
 def _open(request: urllib.request.Request, timeout: float) -> Any:
     global _opener
     if _opener is None:
-        _opener = urllib.request.build_opener(
-            _NoRedirect, urllib.request.HTTPSHandler(context=_tls())
-        )
+        # Explicit handlers only: no proxy from the environment, no file/ftp/data.
+        _opener = urllib.request.OpenerDirector()
+        for handler in (
+            urllib.request.UnknownHandler(),
+            urllib.request.HTTPHandler(),
+            urllib.request.HTTPSHandler(context=_tls()),
+            urllib.request.HTTPDefaultErrorHandler(),
+            _NoRedirect(),
+            urllib.request.HTTPErrorProcessor(),
+        ):
+            _opener.add_handler(handler)
     return _opener.open(request, timeout=timeout)
 
 
@@ -223,13 +231,11 @@ def _check_public(url: str, trusted_origin: str) -> None:
     if (parsed.scheme, parsed.netloc) == (trusted.scheme, trusted.netloc):
         return
     host = parsed.hostname or ""
-    if parsed.scheme != "https" or not host:
+    if parsed.scheme != "https" or not host or parsed.port not in (None, 443):
         raise ToolError("The result points to an address that is not https, so it was not opened.")
     try:
         found = {str(info[4][0]) for info in socket.getaddrinfo(host, None)}
     except OSError:
-        if urllib.request.getproxies().get("https"):
-            return  # Behind a proxy, names are looked up by the proxy.
         raise NoAnswer("the file server's name could not be found") from None
     if not all(_is_public(ip) for ip in found):
         raise ToolError("The result points into a private network, so it was not opened.")

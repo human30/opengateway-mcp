@@ -37,6 +37,11 @@ NO_KEY = (
     "Plugins > Installed and enter the key in the dialog that opens. In other clients, set "
     "OPENGATEWAY_API_KEY in this server's env. Don't paste the key into the chat."
 )
+NO_KEY_HOSTED = (
+    "This hosted server holds no OpenGateway key of its own. Send your own key as "
+    "'Authorization: Bearer <key>' (or 'X-OpenGateway-Key: <key>') on the MCP request. "
+    "Everything is billed to that key's balance."
+)
 _HINTS = {
     "invalid_api_key": "The key is wrong, disabled or deleted; the user must enter a valid one.",
     "model_access_denied": "This key may not use that model; the user can allow it in the "
@@ -50,13 +55,26 @@ _HINTS = {
 
 
 class Settings:
-    def __init__(self, env: Mapping[str, str]):
+    def __init__(
+        self,
+        env: Mapping[str, str],
+        *,
+        key: Optional[str] = None,
+        hosted: bool = False,
+        base_url: Optional[str] = None,
+    ):
         def read(name: str) -> str:
             value = (env.get(name) or "").strip()
             return "" if value.startswith("${") else value  # A variable nobody filled in.
 
-        self.key = read("OPENGATEWAY_API_KEY")
-        self.base_url = _base_url(read("OPENGATEWAY_BASE_URL"))
+        # Hosted mode is bring-your-own-key: the key comes from the request, never from
+        # this server's env or files, and the API address is pinned to OpenGateway.
+        self.hosted = hosted
+        self.key = (key or "").strip() if hosted else read("OPENGATEWAY_API_KEY")
+        if hosted:
+            self.base_url = _base_url(base_url or "")
+        else:
+            self.base_url = _base_url(read("OPENGATEWAY_BASE_URL"))
         home = os.path.expanduser("~")
         self.data_dir = read("PLUGIN_DATA") or os.path.join(home, ".opengateway-mcp")
         output = read("OPENGATEWAY_OUTPUT_DIR")
@@ -93,7 +111,7 @@ class Api:
         headers = {"Accept": "*/*", "User-Agent": f"opengateway-mcp/{__version__}"}
         if auth:
             if not self.settings.key:
-                raise ToolError(NO_KEY)
+                raise ToolError(NO_KEY_HOSTED if self.settings.hosted else NO_KEY)
             if not re.fullmatch(r"[\x21-\x7e]+", self.settings.key):
                 raise ToolError("The OpenGateway API key has a space or an odd character in it.")
             headers["Authorization"] = f"Bearer {self.settings.key}"

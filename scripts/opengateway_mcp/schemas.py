@@ -133,7 +133,7 @@ def build(box: Toolbox) -> list[Tool]:
                     "opengateway_models with use_for=chat lists them with prices."
                 ),
                 "images": _strings("Absolute paths of pictures the model should see.", 1, 16),
-                "max_output_tokens": {"type": "integer", "minimum": 1, "description": "Optional."},
+                "max_output_tokens": {"type": "integer", "minimum": 1, "maximum": 200000, "description": "Optional."},
                 "temperature": {"type": "number", "minimum": 0, "maximum": 2},
                 "reasoning_effort": _choice(
                     "For reasoning models; which values work depends on the model.",
@@ -292,7 +292,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "query": _string("Ranking: what to look for."),
                 "documents": _strings("Ranking: the texts to rank.", 1, 2048),
                 "input_type": _choice("For texts. Default document.", "document", "query"),
-                "dimensions": {"type": "integer", "minimum": 1, "description": "2048 or 4096."},
+                "dimensions": {"type": "integer", "minimum": 1, "maximum": 8192, "description": "2048 or 4096."},
                 "model": _string(f"Default {EMBED_MODEL}."),
                 "save_to": SAVE_TO,
             },
