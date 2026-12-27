@@ -115,6 +115,12 @@ Bearer 헤더 대신 `X-OpenGateway-Key: <키>`도 돼요. 키는 메모리에�
 미디어는 base64 data URL로 넣고 결과(글, 음성, 이미지, 영상, 임베딩)는 인라인으로
 돌아오니 `save_to`는 쓸 수 없어요. IP별 속도 제한이 있어요.
 
+OAuth만 받는 클라이언트(Gemini 웹 커스텀 앱, ChatGPT·Claude 웹 커넥터)는 같은
+주소에 OAuth로 연결할 수 있어요. `https://og-mcp.vamp.workers.dev/mcp`를 커스텀
+커넥터/앱으로 추가하고, 승인 페이지가 열리면 본인의 OpenGateway API 키를 한 번만
+넣으세요. 키는 발급되는 토큰 안에 암호화돼 들어가고 서버에 저장되지 않으며, 모든
+호출은 그 키로 과금돼요. 연결을 끊으려면 OpenGateway에서 키를 폐기하세요.
+
 직접 호스팅하려면 `worker/`를 Wrangler로 배포하거나, Python 서버를 같은 방식으로
 돌리세요:
 

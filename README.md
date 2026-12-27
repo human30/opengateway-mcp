@@ -117,6 +117,13 @@ server there are no file paths: media goes in as base64 data URLs and results (t
 audio, images, video, embeddings) come back inline, so `save_to` is not available.
 Requests are rate-limited per IP.
 
+Clients that only accept OAuth (Gemini web custom apps, ChatGPT/Claude web
+connectors) can connect to the same URL with OAuth: add
+`https://og-mcp.vamp.workers.dev/mcp` as a custom connector/app, and when the
+authorize page opens, paste your own OpenGateway API key once. The key is
+encrypted into the issued token and is not stored on the server; every call is
+billed to that key. Revoke the key at OpenGateway to disconnect.
+
 To host your own instance, deploy `worker/` with Wrangler, or run the Python
 server the same way:
 

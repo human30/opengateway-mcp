@@ -702,8 +702,280 @@ async function handle(message, key) {
   }
 }
 
+// --- OAuth 2.1 (stateless, sealed tokens) -----------------------------------
+// For clients that only accept OAuth (Gemini/ChatGPT/Claude web connectors).
+// The user pastes their own OpenGateway key once on /authorize; the key is
+// AES-GCM-sealed into the issued tokens and never stored server-side. The
+// only Worker secret is OAUTH_SEALING_KEY (base64, 32 bytes), used to seal
+// and unseal; it is not an OpenGateway key and cannot spend anything.
+const TOKEN_PREFIX = "ogmcp1.";
+const b64url = (raw) => btoa(String.fromCharCode(...raw)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64url = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+
+async function sealingKey(env) {
+  const raw = env && env.OAUTH_SEALING_KEY;
+  if (!raw) return null;
+  try {
+    const bytes = unb64url(String(raw).trim());
+    if (bytes.length !== 32) return null;
+    return await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+  } catch { return null; }
+}
+
+async function seal(env, payload) {
+  const key = await sealingKey(env);
+  if (!key) throw new Error("oauth_unconfigured");
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new TextEncoder().encode(JSON.stringify(payload));
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, data));
+  return TOKEN_PREFIX + b64url(iv) + "." + b64url(cipher);
+}
+
+async function unseal(env, token) {
+  if (!token || !String(token).startsWith(TOKEN_PREFIX)) return null;
+  const key = await sealingKey(env);
+  if (!key) return null;
+  try {
+    const [ivPart, cipherPart] = String(token).slice(TOKEN_PREFIX.length).split(".");
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: unb64url(ivPart) }, key, unb64url(cipherPart));
+    const payload = JSON.parse(new TextDecoder().decode(plain));
+    if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) return null;
+    return payload;
+  } catch { return null; }
+}
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function validRedirect(uri) {
+  try {
+    const u = new URL(uri);
+    if (u.hash) return false;
+    if (u.protocol === "https:") return true;
+    return u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  } catch { return false; }
+}
+
+async function clientRedirects(env, clientId) {
+  // Dynamic registration: client_id is itself a sealed registration record.
+  const sealed = await unseal(env, clientId);
+  if (sealed && sealed.typ === "client" && Array.isArray(sealed.redirect_uris))
+    return { redirect_uris: sealed.redirect_uris, client_name: sealed.client_name || "" };
+  // Client ID Metadata Document: client_id is an https URL to a JSON doc.
+  if (/^https:\/\//.test(clientId || "")) {
+    try {
+      const u = new URL(clientId);
+      if (!u.pathname || u.pathname === "/") return null;
+      if (/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[)/.test(u.hostname)) return null;
+      const reply = await fetch(u, { signal: AbortSignal.timeout(5000), redirect: "error",
+        headers: { Accept: "application/json" } });
+      if (!reply.ok) return null;
+      const raw = await reply.text();
+      if (raw.length > 65536) return null;
+      const doc = JSON.parse(raw);
+      if (doc.client_id !== clientId || !Array.isArray(doc.redirect_uris)) return null;
+      return { redirect_uris: doc.redirect_uris.filter(validRedirect), client_name: doc.client_name || "" };
+    } catch { return null; }
+  }
+  return null;
+}
+
+function oauthError(status, error, description) {
+  return new Response(JSON.stringify({ error, error_description: description }), {
+    status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+async function handleOAuth(request, env, url) {
+  const origin = url.origin;
+  const resource = origin + "/mcp";
+  const json = (status, payload) => new Response(JSON.stringify(payload), {
+    status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+
+  if (url.pathname === "/.well-known/oauth-protected-resource" ||
+      url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+    if (request.method !== "GET") return oauthError(405, "invalid_request", "Use GET.");
+    return json(200, {
+      resource, authorization_servers: [origin], scopes_supported: ["mcp"],
+      bearer_methods_supported: ["header"], resource_name: "OpenGateway MCP",
+    });
+  }
+  if (url.pathname === "/.well-known/oauth-authorization-server" ||
+      url.pathname === "/.well-known/openid-configuration") {
+    if (request.method !== "GET") return oauthError(405, "invalid_request", "Use GET.");
+    return json(200, {
+      issuer: origin,
+      authorization_endpoint: origin + "/authorize",
+      token_endpoint: origin + "/token",
+      registration_endpoint: origin + "/register",
+      scopes_supported: ["mcp"],
+      response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["none"],
+      client_id_metadata_document_supported: true,
+      authorization_response_iss_parameter_supported: true,
+    });
+  }
+  if (!(await sealingKey(env)))
+    return oauthError(503, "temporarily_unavailable", "OAuth is not configured on this server.");
+
+  if (url.pathname === "/register") {
+    if (request.method !== "POST") return oauthError(405, "invalid_request", "Use POST.");
+    let body;
+    try { body = await request.json(); } catch { return oauthError(400, "invalid_client_metadata", "JSON body required."); }
+    const redirects = Array.isArray(body.redirect_uris) ? body.redirect_uris.filter(validRedirect) : [];
+    if (!redirects.length || redirects.length !== (body.redirect_uris || []).length)
+      return oauthError(400, "invalid_redirect_uri", "redirect_uris must be https (or http localhost) without fragments.");
+    const clientId = await seal(env, { typ: "client", redirect_uris: redirects,
+      client_name: String(body.client_name || "").slice(0, 200), iat: Math.floor(Date.now() / 1000) });
+    return json(201, {
+      client_id: clientId, client_id_issued_at: Math.floor(Date.now() / 1000),
+      redirect_uris: redirects, client_name: body.client_name || undefined,
+      grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
+      token_endpoint_auth_method: "none", scope: "mcp",
+    });
+  }
+
+  if (url.pathname === "/authorize") {
+    const params = request.method === "GET"
+      ? url.searchParams
+      : new URLSearchParams(await request.text());
+    const get = (n) => params.get(n) || "";
+    const clientId = get("client_id"), redirectUri = get("redirect_uri");
+    const client = await clientRedirects(env, clientId);
+    if (!client) return oauthError(400, "invalid_client", "Unknown client_id; register first.");
+    if (!client.redirect_uris.includes(redirectUri))
+      return oauthError(400, "invalid_redirect_uri", "redirect_uri does not match the registered one.");
+    const fail = (error, description) => {
+      const back = new URL(redirectUri);
+      back.searchParams.set("error", error);
+      back.searchParams.set("error_description", description);
+      if (get("state")) back.searchParams.set("state", get("state"));
+      back.searchParams.set("iss", origin);
+      return Response.redirect(back.toString(), 302);
+    };
+    if (get("response_type") !== "code") return fail("unsupported_response_type", "Only code is supported.");
+    if (!get("code_challenge") || get("code_challenge_method") !== "S256")
+      return fail("invalid_request", "PKCE with S256 is required.");
+    const wantedResource = get("resource");
+    if (wantedResource && wantedResource !== resource)
+      return fail("invalid_target", "resource must be " + resource);
+    if (get("scope") && !get("scope").split(" ").every((s) => s === "mcp"))
+      return fail("invalid_scope", "Only the mcp scope is supported.");
+
+    if (request.method === "GET") {
+      const csrf = await seal(env, { typ: "csrf", exp: Math.floor(Date.now() / 1000) + 600,
+        bind: await sha256(clientId + "\n" + redirectUri + "\n" + get("code_challenge")) });
+      const hidden = ["response_type", "client_id", "redirect_uri", "state", "scope",
+        "code_challenge", "code_challenge_method", "resource"]
+        .map((n) => `<input type="hidden" name="${n}" value="${esc(get(n))}">`).join("");
+      const html = `<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenGateway MCP 연결 / Connect</title>
+<style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;line-height:1.6}
+input[type=password]{width:100%;padding:.7rem;font-size:1rem;box-sizing:border-box}
+button{margin-top:1rem;padding:.7rem 1.4rem;font-size:1rem;cursor:pointer}
+.note{background:#f4f4f5;border-radius:.5rem;padding:1rem}</style></head><body>
+<h1>OpenGateway MCP 연결</h1>
+<p>${esc(client.client_name || "클라이언트")}가 OpenGateway MCP에 연결하려고 해요.
+본인의 OpenGateway API 키를 한 번만 넣어주세요.</p>
+<div class="note"><p><strong>키는 서버에 저장되지 않아요.</strong> 암호화해서 발급되는 토큰 안에만
+봉인되고, 도구 호출 때 그 키로만 과금돼요. 연결을 끊으려면 OpenGateway에서 키를 폐기하세요.</p>
+<p><strong>Your key is not stored on the server.</strong> It is encrypted into the issued
+token only, and every call is billed to that key. Revoke the key at OpenGateway to disconnect.</p></div>
+<form method="post" action="/authorize">${hidden}
+<input type="hidden" name="csrf" value="${esc(csrf)}">
+<label>OpenGateway API 키 / API key<br>
+<input type="password" name="api_key" required autocomplete="off" autofocus></label><br>
+<button type="submit">연결 / Connect</button></form>
+<p><a href="https://opengateway.ai">OpenGateway</a>에서 키를 만들 수 있어요.</p>
+</body></html>`;
+      return new Response(html, { headers: {
+        "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://localhost:* http://127.0.0.1:*",
+        "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+      }});
+    }
+    if (request.method !== "POST") return oauthError(405, "invalid_request", "Use GET or POST.");
+    const originHeader = request.headers.get("Origin");
+    if (originHeader && originHeader !== origin)
+      return oauthError(403, "invalid_request", "Origin not allowed.");
+    const csrf = await unseal(env, get("csrf"));
+    if (!csrf || csrf.typ !== "csrf" ||
+        csrf.bind !== await sha256(clientId + "\n" + redirectUri + "\n" + get("code_challenge")))
+      return oauthError(400, "invalid_request", "Form expired; start again.");
+    const apiKey = get("api_key").trim();
+    if (apiKey.length < 8 || apiKey.length > 512 || ![...apiKey].every((c) => c >= "!" && c <= "~"))
+      return oauthError(400, "invalid_request", "That does not look like an API key.");
+    const code = await seal(env, { typ: "code", key: apiKey, client_id: clientId,
+      redirect_uri: redirectUri, code_challenge: get("code_challenge"), resource,
+      exp: Math.floor(Date.now() / 1000) + 300 });
+    const back = new URL(redirectUri);
+    back.searchParams.set("code", code);
+    if (get("state")) back.searchParams.set("state", get("state"));
+    back.searchParams.set("iss", origin);
+    return Response.redirect(back.toString(), 302);
+  }
+
+  if (url.pathname === "/token") {
+    if (request.method !== "POST") return oauthError(405, "invalid_request", "Use POST.");
+    const params = new URLSearchParams(await request.text());
+    const get = (n) => params.get(n) || "";
+    const wantedResource = get("resource");
+    if (wantedResource && wantedResource !== resource)
+      return oauthError(400, "invalid_target", "resource must be " + resource);
+    const issue = async (apiKey, clientId) => {
+      const now = Math.floor(Date.now() / 1000);
+      return json(200, {
+        access_token: await seal(env, { typ: "access", key: apiKey, client_id: clientId,
+          resource, exp: now + 3600 }),
+        token_type: "Bearer", expires_in: 3600, scope: "mcp",
+        refresh_token: await seal(env, { typ: "refresh", key: apiKey, client_id: clientId,
+          resource, exp: now + 30 * 86400 }),
+      });
+    };
+    if (get("grant_type") === "authorization_code") {
+      const code = await unseal(env, get("code"));
+      if (!code || code.typ !== "code")
+        return oauthError(400, "invalid_grant", "Code is invalid or expired.");
+      if (get("client_id") && get("client_id") !== code.client_id)
+        return oauthError(400, "invalid_grant", "client_id does not match the code.");
+      if (get("redirect_uri") && get("redirect_uri") !== code.redirect_uri)
+        return oauthError(400, "invalid_grant", "redirect_uri does not match the code.");
+      const verifier = get("code_verifier");
+      if (!verifier) return oauthError(400, "invalid_request", "code_verifier is required.");
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+      if (b64url(digest) !== code.code_challenge)
+        return oauthError(400, "invalid_grant", "PKCE verification failed.");
+      return issue(code.key, code.client_id);
+    }
+    if (get("grant_type") === "refresh_token") {
+      const refresh = await unseal(env, get("refresh_token"));
+      if (!refresh || refresh.typ !== "refresh" || refresh.resource !== resource)
+        return oauthError(400, "invalid_grant", "Refresh token is invalid or expired.");
+      if (get("client_id") && get("client_id") !== refresh.client_id)
+        return oauthError(400, "invalid_grant", "client_id does not match the refresh token.");
+      return issue(refresh.key, refresh.client_id);
+    }
+    return oauthError(400, "unsupported_grant_type", "Use authorization_code or refresh_token.");
+  }
+  return null;
+}
+
+async function resolveKey(request, env, url) {
+  const raw = extractKey(request);
+  if (!raw) return "";
+  if (!raw.startsWith(TOKEN_PREFIX)) return raw;
+  const payload = await unseal(env, raw);
+  if (!payload || payload.typ !== "access" || payload.resource !== url.origin + "/mcp") return "";
+  return payload.key || "";
+}
+
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     const json = (status, payload, extra = {}) => new Response(JSON.stringify(payload), {
       status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...extra },
@@ -713,10 +985,14 @@ export default {
     if (request.method === "GET" && url.pathname === "/")
       return new Response(
         "OpenGateway MCP (hosted, bring your own key)\n" +
-        "POST /mcp with Authorization: Bearer <your OpenGateway key>\n" +
+        "POST /mcp with Authorization: Bearer <your OpenGateway key>, or connect via OAuth\n" +
         "Source: https://github.com/human30/opengateway-mcp\n",
         { headers: { "Content-Type": "text/plain; charset=utf-8" } });
-    if (url.pathname !== "/mcp") return json(404, rpcError(null, -32000, "POST to /mcp."));
+    if (url.pathname !== "/mcp") {
+      const oauth = await handleOAuth(request, env, url);
+      if (oauth) return oauth;
+      return json(404, rpcError(null, -32000, "POST to /mcp."));
+    }
     if (request.method !== "POST")
       return json(405, rpcError(null, -32000, "Use POST for MCP messages."), { Allow: "POST" });
     const origin = request.headers.get("Origin");
@@ -741,12 +1017,13 @@ export default {
     }
     if (Array.isArray(message))
       return json(400, rpcError(null, -32600, "Batching is not supported."));
-    const key = extractKey(request);
+    const key = await resolveKey(request, env, url);
     const isCall = message && message.method === "tools/call";
     const answer = await handle(message, key);
     if (answer === null) return new Response(null, { status: 202 });
     if (isCall && !key)
-      return json(401, answer, { "WWW-Authenticate": 'Bearer realm="opengateway-mcp"' });
+      return json(401, answer, { "WWW-Authenticate":
+        `Bearer realm="opengateway-mcp", resource_metadata="${url.origin}/.well-known/oauth-protected-resource/mcp", scope="mcp"` });
     return json(200, answer);
   },
 };
