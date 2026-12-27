@@ -1,72 +1,74 @@
+**English** | [한국어](README.ko.md)
+
 # OpenGateway MCP
 
-[OpenGateway](https://opengateway.ai/) 키 하나로 다른 모델에게 묻기, 음성 만들기와 받아쓰기, 이미지, 영상, 디시전, 임베딩, 잔액 조회까지 하는 MCP 서버예요. Antigravity 플러그인으로 바로 설치되고, stdio MCP를 쓰는 다른 앱에서도 돼요.
+An MCP server that, with a single [OpenGateway](https://opengateway.ai/) key, lets you ask other models, generate speech and transcribe audio, and work with images, video, decisions, embeddings, and balance checks. It installs directly as an Antigravity plugin, and also works in other apps that support stdio MCP.
 
-> OpenGateway 소개: https://opengateway.ai/?ref=EY8ZB6QM — 이 링크는 추천(레퍼럴) 링크예요. 내 쉐어는 0%이고, 레퍼러가 100% 가져가는 코드예요.
+> About OpenGateway: https://opengateway.ai/?ref=EY8ZB6QM — this is a referral link. My share is 0%, and the referrer takes 100% with this code.
 
-- 내 컴퓨터에서만 돌아요. 따로 띄워 두거나 올려 둘 서버가 없어요.
-- Python 3.9 이상만 있으면 되고, 더 설치하는 패키지가 없어요.
-- OpenGateway의 공식 제품이 아니에요.
+- It runs only on your own computer. There is no server to keep running or host anywhere.
+- All you need is Python 3.9 or later; no additional packages to install.
+- This is not an official OpenGateway product.
 
-## Antigravity에 설치하기
+## Installing in Antigravity
 
-1. 터미널에서 내려받아 설치해요.
+1. Download and install it from a terminal.
 
    ```bash
    git clone https://github.com/human30/opengateway-mcp ~/opengateway-mcp
    agy plugin install ~/opengateway-mcp
    ```
 
-2. Antigravity의 **Plugins > Installed**에서 OpenGateway를 켜고, 뜨는 창에 OpenGateway API 키를 넣어요. 키를 채팅에 붙여 넣지는 마세요.
-3. 새 대화에서 "OpenGateway 잔액 알려줘"라고 해보세요. 무료 조회예요.
+2. In Antigravity, go to **Plugins > Installed**, enable OpenGateway, and enter your OpenGateway API key in the window that appears. Do not paste your key into the chat.
+3. In a new conversation, try asking "Tell me my OpenGateway balance." This is a free lookup.
 
-`agy` 명령이 없으면 1번 대신 폴더를 바로 넣어도 돼요.
+If you don't have the `agy` command, you can put the folder in place directly instead of step 1.
 
 ```bash
 git clone https://github.com/human30/opengateway-mcp ~/.gemini/config/plugins/opengateway
 ```
 
-업데이트할 때는 `git -C ~/opengateway-mcp pull`을 하고 설치 명령을 다시 실행해요. Windows에서 `python3` 명령이 없으면 `mcp_config.json`의 `python3`를 `python`으로 바꿔요.
+To update, run `git -C ~/opengateway-mcp pull` and run the install command again. On Windows, if there is no `python3` command, change `python3` to `python` in `mcp_config.json`.
 
-Antigravity는 기본으로 도구를 쓸 때마다 물어봐요. 무료 조회만 묻지 않게 하려면 그 도구들만 허용해 두세요.
+By default, Antigravity asks for permission every time a tool is used. If you only want the free lookups to run without asking, allow just those tools.
 
-## 할 수 있는 일
+## What it can do
 
-모든 비용은 내 OpenGateway 잔액에서 나가요. 가격은 2026-12-26에 OpenGateway의 모델 페이지에서 본 값이라 바뀔 수 있어요.
+All costs come out of your OpenGateway balance. Prices are as seen on OpenGateway's model page on 2026-12-26 and may change.
 
-| 하고 싶은 일 | 도구 | 비용 |
+| What you want to do | Tool | Cost |
 | --- | --- | --- |
-| 다른 모델에게 묻기 (이미지도 보여줄 수 있음) | `opengateway_chat` | 토큰당. 기본 모델 `openai/gpt-6-luna`는 100만 토큰에 입력 $0.10, 출력 $0.50 |
-| 글을 음성으로 | `opengateway_text_to_speech` | 100만 자에 $10 |
-| 녹음을 글로 | `opengateway_transcribe` | 1분에 $0.002 |
-| 이미지 만들기, 고치기 | `opengateway_generate_image`, `opengateway_edit_image` | 기본 모델은 장당 $0.010 |
-| 영상 만들기 (4~15초) | `opengateway_start_video`, `opengateway_video_status` | 1초에 480p $0.038, 768p $0.08, 2K $0.13 |
-| 디시전 (예/아니요 확률, 고르기, 점수) | `opengateway_decide` | 토큰당, 아주 쌈 |
-| 임베딩, 질문에 맞는 글 순위 | `opengateway_embed` | 토큰당 |
-| 잔액, 모델과 가격, 답변 하나의 실제 비용 | `opengateway_credits`, `opengateway_models`, `opengateway_generation_cost` | 무료 |
+| Ask another model (you can also show it images) | `opengateway_chat` | Per token. The default model `openai/gpt-6-luna` costs $0.10 input and $0.50 output per 1 million tokens |
+| Turn text into speech | `opengateway_text_to_speech` | $10 per 1 million characters |
+| Turn a recording into text | `opengateway_transcribe` | $0.002 per minute |
+| Create and edit images | `opengateway_generate_image`, `opengateway_edit_image` | $0.010 per image with the default model |
+| Create video (4–15 seconds) | `opengateway_start_video`, `opengateway_video_status` | Per second: 480p $0.038, 768p $0.08, 2K $0.13 |
+| Decisions (yes/no probabilities, choosing, scoring) | `opengateway_decide` | Per token, very cheap |
+| Embeddings, ranking text by relevance to a question | `opengateway_embed` | Per token |
+| Balance, models and prices, the actual cost of a single response | `opengateway_credits`, `opengateway_models`, `opengateway_generation_cost` | Free |
 
-**라이브(실시간 음성 대화)는 안 돼요.** OpenGateway의 모델 목록과 API 문서에 실시간 엔드포인트가 없어요. 받아쓰기, 채팅, 음성 만들기를 차례로 이으면 한 번씩 주고받는 대화는 되지만 라이브는 아니에요.
+**Live (real-time voice conversation) is not supported.** OpenGateway's model list and API documentation have no real-time endpoint. Chaining transcription, chat, and speech generation together gives you a turn-by-turn conversation, but it isn't live.
 
-## 돈과 파일을 지키는 방법
+## How it protects your money and files
 
-- **결제 여부가 불확실하면 다시 보내지 않아요.** 시작 전에 거절됐다는 답이 분명할 때만 자동으로 다시 시도해요. 연결이 끊기거나 답이 이상하면 이미 결제됐을 수 있으니 먼저 OpenGateway에서 내역을 확인하세요.
-- **취소하면 다음 결제는 멈춰요.** 이미 보낸 요청의 답은 서버가 살아 있는 동안 끝까지 받아요. 같은 서버에서 한 시간 안에 같은 요청을 하면 아직 전달하지 않은 결과를 돌려줘요. 영상 이외의 도구는 서버를 다시 켜면 이 기록이 사라져요.
-- **영상은 보내기 전에 주문을 기록해요.** 같은 컴퓨터에서 데이터 폴더, API 주소, 키가 같으면 여러 앱에서 동시에 주문해도 같은 영상은 한 번만 보내요. 기본값을 포함한 설정, 설명, 입력 사진의 내용이 같으면 24시간 동안 중복을 막아요. 새로 결제해서 한 편 더 만들 때만 `new_take=true`를 써요.
-- **진짜 미디어 파일만 보내요.** 이름이 아니라 내용을 보고 이미지와 오디오만 올려요. 키 파일이나 `.env`는 이름을 바꿔도 안 나가요.
-- **있던 파일은 덮어쓰지 않아요.** 시스템 폴더와 `.ssh` 같은 폴더에도 저장하지 않아요.
-- **키는 OpenGateway에만 보내요.** 로그, 답변, 저장 파일에는 남기지 않고, 영상 파일이 다른 서버에 있으면 그쪽에는 키를 빼고 요청해요.
+- **If it's uncertain whether you were charged, it doesn't resend.** It only retries automatically when the response clearly says the request was rejected before it started. If the connection drops or the response looks wrong, you may already have been charged, so check your history on OpenGateway first.
+- **Cancelling stops the next charge.** The response to a request already sent is received in full for as long as the server stays alive. If you make the same request on the same server within an hour, it returns the not-yet-delivered result. For tools other than video, this record disappears when the server restarts.
+- **Video orders are recorded before they're sent.** On the same computer, if the data folder, API address, and key are the same, the same video is sent only once even if ordered from multiple apps at the same time. If the settings (including defaults), description, and input image contents are the same, duplicates are blocked for 24 hours. Use `new_take=true` only when you want to pay again to make one more.
+- **Only real media files are sent.** It looks at the content, not the name, and uploads only images and audio. Key files and `.env` files never go out, even if renamed.
+- **Existing files are never overwritten.** It also doesn't save into system folders or folders like `.ssh`.
+- **Your key is sent only to OpenGateway.** It isn't left in logs, responses, or saved files, and if a video file is on another server, the request to that server is made without the key.
 
-결과는 플러그인의 데이터 폴더 안 `outputs`에 저장되고, 답변에 전체 경로가 나와요. 작업 폴더에 받고 싶으면 그렇게 말하면 돼요.
+Results are saved in `outputs` inside the plugin's data folder, and the response includes the full path. If you want them in your working folder, just say so.
 
-### 영상 주문을 이어서 받으려면
+### Resuming a video order
 
-`opengateway_video_status`를 인자 없이 부르면 최근 주문 10건이 나와요. `job_id`를 넣어 다시 받는 건 무료예요. `unconfirmed`는 주문을 보냈는지, 결제됐는지 아직 모른다는 뜻이에요. 표시된 임시 번호로는 영상을 받을 수 없어요. 주문 도중 앱을 껐다면 내역을 확인한 뒤에만 다시 주문하세요.
+Calling `opengateway_video_status` with no arguments shows your 10 most recent orders. Fetching again with a `job_id` is free. `unconfirmed` means it's not yet known whether the order was sent or charged. You can't retrieve a video with the temporary number shown. If you closed the app while ordering, only order again after checking your history.
 
-주문 기록은 `PLUGIN_DATA`(기본 `~/.opengateway-mcp`) 아래 `jobs`에 SQLite로 저장해요. 키와 API 주소가 달라지면 목록과 중복 확인 범위도 달라져요. 예전 JSON 기록은 어느 키의 주문인지 몰라서 목록에 넣지 않고 하루 동안 중복 여부만 확인해요. 예전 작업 번호가 있다면 원래 키로 조회하세요. 기록을 지우거나 다른 컴퓨터에서 주문하면 중복을 막을 수 없어요.
+Order records are stored in SQLite under `jobs` in `PLUGIN_DATA` (default `~/.opengateway-mcp`). If the key and API address differ, the list and the scope of duplicate checking differ too. Old JSON records don't say which key ordered them, so they aren't included in the list and are only checked for duplicates for one day. If you have an old job number, look it up with the original key. If you delete the records or order from another computer, duplicates can't be blocked.
 
-## 다른 앱에서 쓰기
+## Using it in other apps
 
-stdio MCP를 지원하는 앱이면 이렇게 넣어요.
+In any app that supports stdio MCP, add it like this.
 
 ```json
 {
@@ -80,23 +82,23 @@ stdio MCP를 지원하는 앱이면 이렇게 넣어요.
 }
 ```
 
-도구 하나를 60초만 기다리는 앱이 많아서, 시간 제한 설정이 있으면 10분으로 늘려 두는 게 좋아요.
+Many apps only wait 60 seconds for a single tool, so if there's a timeout setting, it's best to raise it to 10 minutes.
 
-| 환경 변수 | 뜻 |
+| Environment variable | Meaning |
 | --- | --- |
-| `OPENGATEWAY_API_KEY` | 필수. 모델 목록만 키 없이 볼 수 있어요. |
-| `OPENGATEWAY_OUTPUT_DIR` | 결과를 저장할 폴더. 기본은 `~/.opengateway-mcp/outputs`. |
-| `OPENGATEWAY_CHAT_MODEL`, `OPENGATEWAY_IMAGE_MODEL` | 기본 모델. |
-| `OPENGATEWAY_BASE_URL` | 다른 주소를 쓸 때만. |
+| `OPENGATEWAY_API_KEY` | Required. Only the model list can be viewed without a key. |
+| `OPENGATEWAY_OUTPUT_DIR` | Folder where results are saved. Default is `~/.opengateway-mcp/outputs`. |
+| `OPENGATEWAY_CHAT_MODEL`, `OPENGATEWAY_IMAGE_MODEL` | Default models. |
+| `OPENGATEWAY_BASE_URL` | Only when using a different address. |
 
-## 코드
+## Code
 
-`scripts/opengateway_mcp`에 있어요. `mcp_stdio.py`(MCP 프로토콜), `web.py`(HTTP), `files.py`(파일 보호), `once.py`(이중 결제 방지), `jobs.py`(작업 기록)는 OpenGateway를 몰라서 다른 MCP 서버로 그대로 복사할 수 있어요. `api.py`(요청과 가격), `schemas.py`(도구 설명과 입력 형식), `tools.py`(도구 실행), `video_orders.py`(영상 주문과 복구)는 OpenGateway 전용이에요.
+It's in `scripts/opengateway_mcp`. `mcp_stdio.py` (MCP protocol), `web.py` (HTTP), `files.py` (file protection), `once.py` (double-charge prevention), and `jobs.py` (job records) don't know anything about OpenGateway, so they can be copied as-is into another MCP server. `api.py` (requests and pricing), `schemas.py` (tool descriptions and input formats), `tools.py` (tool execution), and `video_orders.py` (video ordering and recovery) are OpenGateway-specific.
 
 ```bash
 python3 -m unittest discover -s tests
 ```
 
-테스트는 가짜 서버만 써서 돈이 들지 않아요. MCP는 2024-11-05부터 2025-11-25까지의 연결 방식과 2026-07-28의 새 방식을 모두 지원해요.
+The tests use only a fake server, so they cost nothing. It supports both the MCP connection methods from 2024-11-05 through 2025-11-25 and the new method from 2026-07-28.
 
 MIT License.
