@@ -54,6 +54,9 @@ have been billed.
 - Media goes in as base64 data URLs and results come back inline; there are no file paths.
 - Video takes minutes: opengateway_start_video returns a job_id, opengateway_video_status \
 fetches the result. Never start the same video twice.
+- opengateway_chat can search the web (web_search). If a model is blocked \
+another one answers; when the result holds instead_of, tell the user which.
+- Any paid tool with estimate_only returns the price and sends nothing.
 - There is no live voice or realtime model on OpenGateway."""
 
 

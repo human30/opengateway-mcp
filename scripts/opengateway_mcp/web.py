@@ -59,7 +59,7 @@ def _open(request: urllib.request.Request, timeout: float) -> Any:
     global _opener
     if _opener is None:
         # Explicit handlers only: no proxy from the environment, no file/ftp/data.
-        _opener = urllib.request.OpenerDirector()
+        opener = urllib.request.OpenerDirector()
         for handler in (
             urllib.request.UnknownHandler(),
             urllib.request.HTTPHandler(),
@@ -68,7 +68,8 @@ def _open(request: urllib.request.Request, timeout: float) -> Any:
             _NoRedirect(),
             urllib.request.HTTPErrorProcessor(),
         ):
-            _opener.add_handler(handler)
+            opener.add_handler(handler)
+        _opener = opener  # Only now, because another thread may already be waiting for it.
     return _opener.open(request, timeout=timeout)
 
 

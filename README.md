@@ -39,7 +39,7 @@ All costs come out of your OpenGateway balance. Prices are as seen on OpenGatewa
 
 | What you want to do | Tool | Cost |
 | --- | --- | --- |
-| Ask another model (you can also show it images) | `opengateway_chat` | Per token. The default model `deepseek/deepseek-v4.1-flash-eco` costs $0.03 input and $0.12 output per 1 million tokens (90% off; the list price is $0.30 and $1.20) |
+| Ask another model (with images, text files and web search) | `opengateway_chat` | Per token. The default model `deepseek/deepseek-v4.1-flash-eco` costs $0.03 input and $0.12 output per 1 million tokens (90% off; the list price is $0.30 and $1.20). A web search costs $0.007 more each with the default model and $0.010 with GPT-6 Luna |
 | Turn text into speech | `opengateway_text_to_speech` | $10 per 1 million characters |
 | Turn a recording into text | `opengateway_transcribe` | $0.002 per minute |
 | Create and edit images | `opengateway_generate_image`, `opengateway_edit_image` | $0.010 per image with the default model |
@@ -48,6 +48,10 @@ All costs come out of your OpenGateway balance. Prices are as seen on OpenGatewa
 | Embeddings, ranking text by relevance to a question | `opengateway_embed` | Per token |
 | Balance, models and prices, the actual cost of a single response | `opengateway_credits`, `opengateway_models`, `opengateway_generation_cost` | Free |
 
+**If a model is blocked, another one answers.** `opengateway_chat` moves on to GPT-6 Luna and then Claude Haiku 5.5, both at $0.10 input and $0.50 output per 1 million tokens, three to four times the default model's price. The answer says which model it came from and at what price. For a web search only GPT-6 Luna stands in, because Claude Haiku's page names no search price. It moves on only when the first model was refused, never when your request itself was, and a name you mistyped stays an error that lists similar names. To allow no stand-in, say so ("only with this model"), or set `OPENGATEWAY_CHAT_FALLBACKS` to `none`.
+
+**You can see the price first.** Say "just show me the price" and every paid tool returns the price without sending anything (`estimate_only`). Chat can only be estimated for the input, because nobody knows the length of the answer in advance.
+
 **Live (real-time voice conversation) is not supported.** OpenGateway's model list and API documentation have no real-time endpoint. Chaining transcription, chat, and speech generation together gives you a turn-by-turn conversation, but it isn't live.
 
 ## How it protects your money and files
@@ -55,7 +59,8 @@ All costs come out of your OpenGateway balance. Prices are as seen on OpenGatewa
 - **If it's uncertain whether you were charged, it doesn't resend.** It only retries automatically when the response clearly says the request was rejected before it started. If the connection drops or the response looks wrong, you may already have been charged, so check your history on OpenGateway first.
 - **Cancelling stops the next charge.** The response to a request already sent is received in full for as long as the server stays alive. If you make the same request on the same server within an hour, it returns the not-yet-delivered result. For tools other than video, this record disappears when the server restarts.
 - **Video orders are recorded before they're sent.** On the same computer, if the data folder, API address, and key are the same, the same video is sent only once even if ordered from multiple apps at the same time. If the settings (including defaults), description, and input image contents are the same, duplicates are blocked for 24 hours. Use `new_take=true` only when you want to pay again to make one more.
-- **Only real media files are sent.** It looks at the content, not the name, and uploads only images and audio. Key files and `.env` files never go out, even if renamed.
+- **Only real media files are uploaded.** For images, audio and video it looks at the content, not the name, so a renamed key file or `.env` doesn't go out.
+- **Text files are checked for secrets.** The `files` of `opengateway_chat` can be any text up to 4 MiB in total. It refuses key files, `.env`, credential files, folders like `.ssh` and `.config`, and any text with a private key or your OpenGateway key in it. It can't recognise a password in an ordinary document, so check what you hand over.
 - **Existing files are never overwritten.** It also doesn't save into system folders or folders like `.ssh`.
 - **Your key is sent only to OpenGateway.** It isn't left in logs, responses, or saved files, and if a video file is on another server, the request to that server is made without the key.
 
@@ -90,6 +95,7 @@ Many apps only wait 60 seconds for a single tool, so if there's a timeout settin
 | `OPENGATEWAY_API_KEY` | Required. Only the model list can be viewed without a key. |
 | `OPENGATEWAY_OUTPUT_DIR` | Folder where results are saved. Default is `~/.opengateway-mcp/outputs`. |
 | `OPENGATEWAY_CHAT_MODEL`, `OPENGATEWAY_IMAGE_MODEL` | Default models. |
+| `OPENGATEWAY_CHAT_FALLBACKS` | Who answers when a chat model is blocked: model IDs separated by commas, or `none`. |
 | `OPENGATEWAY_BASE_URL` | Only when using a different address. |
 
 ## Hosted endpoint (bring your own key)
@@ -114,7 +120,8 @@ billed to that key's balance. Tool calls without a key are rejected; discovery
 `X-OpenGateway-Key: <key>` works instead of the Bearer header. Keys are kept only in
 memory, never logged or saved, and are sent only to `apis.opengateway.ai`. On the hosted
 server there are no file paths: media goes in as base64 data URLs and results (text,
-audio, images, video, embeddings) come back inline, so `save_to` is not available.
+audio, images, video, embeddings) come back inline, so `save_to` and `files` are not
+available. Everything else, web search and stand-in models included, works the same.
 Requests are rate-limited per IP.
 
 Clients that only accept OAuth (Gemini web custom apps, ChatGPT/Claude web
@@ -137,7 +144,7 @@ is unchanged.
 
 ## Code
 
-It's in `scripts/opengateway_mcp`. `mcp_stdio.py` (MCP protocol), `web.py` (HTTP), `files.py` (file protection), `once.py` (double-charge prevention), and `jobs.py` (job records) don't know anything about OpenGateway, so they can be copied as-is into another MCP server. `api.py` (requests and pricing), `schemas.py` (tool descriptions and input formats), `tools.py` (tool execution), and `video_orders.py` (video ordering and recovery) are OpenGateway-specific.
+It's in `scripts/opengateway_mcp`. `mcp_stdio.py` (MCP protocol), `web.py` (HTTP), `files.py` (file protection), `once.py` (double-charge prevention), and `jobs.py` (job records) don't know anything about OpenGateway, so they can be copied as-is into another MCP server. `api.py` (requests and pricing), `chat.py` (chat requests, stand-in models, web search), `schemas.py` (tool descriptions and input formats), `tools.py` (tool execution), and `video_orders.py` (video ordering and recovery) are OpenGateway-specific.
 
 ```bash
 python3 -m unittest discover -s tests

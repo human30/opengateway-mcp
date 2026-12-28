@@ -22,15 +22,23 @@ FREE_TIMEOUT_S = 30.0
 PAID_TIMEOUT_S = 540.0
 ATTEMPTS = 3
 
+CHAT_MODEL = "deepseek/deepseek-v4.1-flash-eco"
+# Who answers when the asked model is blocked, in this order. They come from other companies,
+# because what stops one company's models seldom stops the next one's.
+CHAT_FALLBACKS = ("openai/gpt-6-luna", "anthropic/claude-haiku-5-5")
+
 # The public catalog says 0 for models that are billed per unit, so these come from their own
 # pages on opengateway.ai/models, read on the date below.
 UNIT_PRICES_DATE = "2026-12-26"
-UNIT_PRICES = {
-    "sionic-ai/qwen3-tts-1.7b": "$10 per 1M characters",
-    "sionic-ai/qwen3-asr-1.7b": "$0.002 per minute of audio",
-    "sionic-ai/flux-3-image-klein": "$0.010 per image",
-    "sionic-ai/sensenova-u1.6": "$0.030 per image",
+UNIT_PRICES = {  # Model: (dollars per unit, the same in words).
+    "sionic-ai/qwen3-tts-1.7b": (10 / 1e6, "$10 per 1M characters"),
+    "sionic-ai/qwen3-asr-1.7b": (0.002, "$0.002 per minute of audio"),
+    "sionic-ai/flux-3-image-klein": (0.010, "$0.010 per image"),
+    "sionic-ai/sensenova-u1.6": (0.030, "$0.030 per image"),
 }
+# A web search is billed on top of the tokens. The catalog leaves this out as well.
+SEARCH_PRICES_DATE = "2026-12-29"
+SEARCH_PRICES = {CHAT_MODEL: "$0.007", "openai/gpt-6-luna": "$0.010"}
 
 NO_KEY = (
     "No OpenGateway API key is set. In Antigravity, turn on the OpenGateway plugin under "
@@ -81,7 +89,10 @@ class Settings:
         self.output_dir = os.path.abspath(
             os.path.expanduser(output or os.path.join(self.data_dir, "outputs"))
         )
-        self.chat_model = read("OPENGATEWAY_CHAT_MODEL") or "deepseek/deepseek-v4.1-flash-eco"
+        self.chat_model = read("OPENGATEWAY_CHAT_MODEL") or CHAT_MODEL
+        spare = [name.strip() for name in read("OPENGATEWAY_CHAT_FALLBACKS").split(",")]
+        # Model IDs separated by commas, or "none"; None when the user has set nothing.
+        self.chat_fallbacks: Optional[list[str]] = [name for name in spare if name] or None
         self.image_model = read("OPENGATEWAY_IMAGE_MODEL") or "sionic-ai/flux-3-image-klein"
 
     def redact(self, value: str) -> str:
@@ -133,10 +144,13 @@ class Api:
         body: bytes,
         content_type: str,
         stop: Optional[threading.Event] = None,
+        *,
+        model: str = "",
     ) -> Reply:
         """Send a billable request and return its 2xx answer.
 
         It goes out again only after an answer that says it was turned away before it started.
+        ``model`` is only for the error message of a mistyped ID.
         """
         headers = self.headers(content_type=content_type)
         for attempt in range(1, ATTEMPTS + 1):
@@ -161,7 +175,10 @@ class Api:
             with reply:
                 code, message = read_error(reply)
                 if attempt == ATTEMPTS or not _turned_away(reply.status, code):
-                    raise self.failure(reply.status, code, message)
+                    failure = self.failure(reply.status, code, message)
+                    if code == "model_not_found":
+                        failure.add(self._close_names(model))
+                    raise failure
                 wait = _retry_after(reply, float(attempt), 10.0)
             if stop is not None:
                 stop.wait(wait)
@@ -172,7 +189,8 @@ class Api:
     def post_json(
         self, path: str, body: dict[str, Any], stop: Optional[threading.Event] = None
     ) -> Reply:
-        return self.post_paid(path, json.dumps(body).encode("utf-8"), "application/json", stop)
+        raw = json.dumps(body).encode("utf-8")
+        return self.post_paid(path, raw, "application/json", stop, model=body.get("model", ""))
 
     def failure(self, status: int, code: str, message: str, *, paid: bool = True) -> "HttpFailure":
         said = f"OpenGateway answered HTTP {status}{f' ({code})' if code else ''}: {message}"
@@ -183,7 +201,7 @@ class Api:
         doubt = paid and not rejected and not _turned_away(status, code)
         if doubt:
             parts.append(MAYBE_BILLED)
-        return HttpFailure(" ".join(parts), status, code, doubt)
+        return HttpFailure(" ".join(parts), status, code, doubt, said=message)
 
     # -- catalog --
 
@@ -211,6 +229,44 @@ class Api:
         except ToolError:
             return {}
 
+    def _close_names(self, model: str) -> str:
+        try:
+            names = close_names(model, [m["id"] for m in self.models()])
+        except ToolError:
+            return ""
+        return f"Close to it: {', '.join(names)}." if names else ""
+
+    # -- costs --
+
+    def price(self, model: str) -> str:
+        return price_text(self.find_model(model) or {"id": model})
+
+    def cost(
+        self, model: str, *, units: float = 0, size: str = "", usage: Any = None
+    ) -> dict[str, Any]:
+        """The cost as OpenGateway reports it, else worked out, else the price in words.
+
+        ``units`` are characters, pictures or seconds, whichever the model is billed by.
+        """
+        usage = usage if isinstance(usage, dict) else {}
+        if usage.get("cost") is not None:
+            return {"cost_usd": usage["cost"]}
+        if model in UNIT_PRICES:
+            if units:
+                return {"estimated_cost_usd": round(UNIT_PRICES[model][0] * units, 8)}
+            return {"price": self.price(model)}
+        pricing = self.find_model(model).get("pricing")
+        pricing = pricing if isinstance(pricing, dict) else {}
+        rates = pricing.get("video_per_second")
+        for name, rate in rates.items() if isinstance(rates, dict) else ():
+            if name.lower() == size.lower():
+                return {"estimated_cost_usd": round(_number(rate) * units, 4)}
+        total = _number(usage.get("prompt_tokens", usage.get("input_tokens")))
+        total *= _number(pricing.get("prompt"))
+        made = _number(usage.get("completion_tokens", usage.get("output_tokens")))
+        total += made * _number(pricing.get("completion"))
+        return {"estimated_cost_usd": round(total, 8)} if total else {"price": self.price(model)}
+
 
 MAYBE_BILLED = (
     "It was not sent again, because it may already have been billed. Tell the user before "
@@ -229,9 +285,14 @@ class CancelledBeforeSend(NotBilled):
 
 
 class HttpFailure(ToolError):
-    def __init__(self, message: str, status: int, code: str, maybe_billed: bool):
+    """An error answer. ``said`` is OpenGateway's own message in it."""
+
+    def __init__(self, message: str, status: int, code: str, maybe_billed: bool, *, said: str = ""):
         super().__init__(message)
-        self.status, self.code, self.maybe_billed = status, code, maybe_billed
+        self.status, self.code, self.maybe_billed, self.said = status, code, maybe_billed, said
+
+    def add(self, sentence: str) -> None:
+        self.args = (f"{self.args[0]} {sentence}".strip(),)
 
 
 class Unanswered(ToolError):
@@ -352,5 +413,36 @@ def price_text(model: dict[str, Any]) -> str:
         discount = pricing.get("discount_percent")
         return f"{text} per 1M tokens" + (f" ({discount}% off included)" if discount else "")
     if model_id in UNIT_PRICES:
-        return f"{UNIT_PRICES[model_id]} (its page on {UNIT_PRICES_DATE})"
+        return f"{UNIT_PRICES[model_id][1]} (its page on {UNIT_PRICES_DATE})"
     return f"not in the catalog; see https://opengateway.ai/models/{model_id}"
+
+
+def search_price(model: str) -> str:
+    if model in SEARCH_PRICES:
+        return f"{SEARCH_PRICES[model]} per search on top (its page on {SEARCH_PRICES_DATE})"
+    return f"a search costs extra; see https://opengateway.ai/models/{model}"
+
+
+def about_tokens(words: str) -> int:
+    """A rough count, rather too high than too low: four letters a token, or one other sign."""
+    plain = sum(1 for sign in words if sign < "\x80")
+    return plain // 4 + len(words) - plain + 1
+
+
+def close_names(wanted: str, known: list[str]) -> list[str]:
+    """Up to three IDs from ``known`` that look like a mistyped or informal ``wanted``."""
+
+    def pairs(name: str) -> set[str]:
+        letters = re.sub(r"[^a-z0-9]", "", name.lower())
+        return {letters[i : i + 2] for i in range(len(letters) - 1)}
+
+    def likeness(name: str) -> float:
+        found = []
+        for asked in (wanted, wanted.split("/")[-1]):
+            for full in (name, name.split("/")[-1]):
+                a, b = pairs(asked), pairs(full)
+                found.append(2 * len(a & b) / (len(a) + len(b)) if a and b else 0.0)
+        return max(found)
+
+    ranked = sorted(((likeness(name), name) for name in known), key=lambda row: (-row[0], row[1]))
+    return [name for score, name in ranked[:3] if score >= 0.5]

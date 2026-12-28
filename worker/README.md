@@ -7,9 +7,13 @@ and keyless tool calls are rejected. Media goes in as base64 data URLs and
 results come back inline.
 
 Tool definitions in `src/tools.js` are generated from the Python server's
-schemas (`scripts/opengateway_mcp/schemas.py`, minus `save_to`/`preview`);
-regenerate after changing schemas. Handlers in `src/index.js` mirror
-`scripts/opengateway_mcp/tools.py` against the same upstream API.
+schemas (`scripts/opengateway_mcp/schemas.py`, minus `save_to`, `preview` and
+`files`). After changing schemas, run `python3 worker/build_tools.py`; a test
+fails while they differ. Handlers in `src/index.js` mirror
+`scripts/opengateway_mcp/tools.py` against the same upstream API, `src/chat.js`
+mirrors `chat.py`, and `src/common.js` holds the models and prices of `api.py`.
+`tests/test_chat.py` runs the same tests against both servers (the Worker's
+part needs Node.js).
 
 OAuth-only clients connect to the same `/mcp` URL: discovery at
 `/.well-known/oauth-protected-resource/mcp`, dynamic registration at

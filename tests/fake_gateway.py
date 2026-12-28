@@ -33,17 +33,32 @@ MP3 = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\xff\xfb\x90\x00" + b"\x00" * 400
 WAV = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 40
 MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 5000
 
+ECO, LUNA, HAIKU = (
+    "deepseek/deepseek-v4.1-flash-eco",
+    "openai/gpt-6-luna",
+    "anthropic/claude-haiku-5-5",
+)
 MODELS = [
     {
-        "id": "deepseek/deepseek-v4.1-flash-eco",
+        "id": ECO,
         "status": "active",
         "endpoints": ["chat_completions", "messages", "responses"],
         "modalities": {"input": ["text", "image"], "output": ["text"]},
         "context_window": 1000000,
-        "pricing": {"prompt": "0.00000003", "completion": "0.00000012"},
+        "pricing": {
+            "prompt": "0.00000003",
+            "completion": "0.00000012",
+            "discount_percent": "90",
+        },
     },
     {
-        "id": "openai/gpt-6-luna",
+        "id": HAIKU,
+        "status": "active",
+        "endpoints": ["chat_completions", "messages", "responses"],
+        "pricing": {"prompt": "0.0000001", "completion": "0.0000005"},
+    },
+    {
+        "id": LUNA,
         "status": "active",
         "endpoints": ["chat_completions", "responses", "decisions"],
         "modalities": {"input": ["text", "image"], "output": ["text"]},
@@ -80,6 +95,7 @@ class Gateway:
     def __init__(self):
         self.requests = []  # (method, path, headers, body)
         self.rules = {}  # path -> list of callables(handler, body) used up one by one
+        self.blocked = {}  # model -> (status, code) of its provider's refusal
         self.video_polls_left = 1
         self.lock = threading.Lock()
         gateway = self
@@ -138,6 +154,7 @@ class Gateway:
 
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.http.daemon_threads = True
+        self.http.handle_error = lambda *_: None  # Some tests hang up on purpose.
         self.url = f"http://127.0.0.1:{self.http.server_port}/v1"
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
 
@@ -154,6 +171,24 @@ class Gateway:
     def gets(self, path):
         return [r for r in self.requests if r[0] == "GET" and r[1].startswith("/v1" + path)]
 
+    def route(self, http, endpoint, body):
+        """The model that answers, picked the way opengateway.ai/docs/gateway/fallbacks says."""
+        body = json.loads(body)
+        known = {m["id"]: m["endpoints"] for m in MODELS if m["status"] == "active"}
+        rejected = failed = None
+        for model in [body["model"], *(body.get("extra") or {}).get("fallbacks", [])]:
+            if model not in known:
+                rejected = rejected or (400, "model_not_found")
+                break
+            if endpoint not in known[model]:
+                rejected = rejected or (400, "unsupported_endpoint")
+            elif model in self.blocked:
+                failed = self.blocked[model]
+            else:
+                return model
+        http.fail(*(failed or rejected), "The model did not answer.")
+        return None
+
     def answer(self, http, path, body):
         if path == "/models":
             http.send(200, {"data": MODELS})
@@ -162,10 +197,17 @@ class Gateway:
         elif path == "/generation":
             http.send(200, {"data": {"id": "chatcmpl-1", "total_cost": 0.000123}})
         elif path == "/chat/completions":
+            model = self.route(http, "chat_completions", body)
+            if not model:
+                return
             asked = json.loads(body)["messages"][-1]["content"]
             http.stream(
                 [
-                    {"id": "chatcmpl-1", "model": "m", "choices": [{"delta": {"content": "You "}}]},
+                    {
+                        "id": "chatcmpl-1",
+                        "model": model,
+                        "choices": [{"delta": {"content": "You "}}],
+                    },
                     {"id": "chatcmpl-1", "choices": [{"delta": {"content": f"said: {asked}"}}]},
                     {"id": "chatcmpl-1", "choices": [{"delta": {}, "finish_reason": "stop"}]},
                     {
@@ -176,15 +218,22 @@ class Gateway:
                 ]
             )
         elif path == "/responses":
+            model = self.route(http, "responses", body)
+            if not model:
+                return
+            link = {"type": "url_citation", "url": "https://example.com/news"}
+            part = {"type": "output_text", "text": "Hello from responses", "annotations": [link]}
+            output = [{"type": "web_search_call"}, {"type": "message", "content": [part]}]
             http.stream(
                 [
-                    {"type": "response.created", "response": {"id": "resp_1", "model": "sol"}},
+                    {"type": "response.created", "response": {"id": "resp_1", "model": model}},
                     {"type": "response.output_text.delta", "delta": "Hello from responses"},
                     {
                         "type": "response.completed",
                         "response": {
                             "id": "resp_1",
                             "status": "completed",
+                            "output": output if json.loads(body).get("tools") else [],
                             "usage": {"input_tokens": 2, "output_tokens": 4},
                         },
                     },

@@ -19,6 +19,9 @@ been billed. Results are also kept in the outputs folder.
 user's workspace.
 - Video takes minutes: opengateway_start_video returns a job_id, opengateway_video_status \
 fetches the file. Never start the same video twice.
+- opengateway_chat can search the web (web_search) and read text files (files). If a model is blocked \
+another one answers; when the result holds instead_of, tell the user which.
+- Any paid tool with estimate_only returns the price and sends nothing.
 - There is no live voice or realtime model on OpenGateway."""
 
 

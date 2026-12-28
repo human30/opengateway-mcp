@@ -11,22 +11,25 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Iterator
 from typing import Any, Optional
 from urllib.parse import quote, urljoin
 
 from .api import (
+    UNIT_PRICES,
     Api,
     HttpFailure,
     NotBilled,
     Unanswered,
+    about_tokens,
     get_settled,
     paid_bytes,
     paid_json,
     price_text,
     read_error,
+    search_price,
 )
-from .files import Outputs, data_url, extension, load_media, sniff, stamp
+from .chat import INLINE_CHARS, ask, line_up
+from .files import Outputs, data_url, extension, load_media, load_text, sniff, stamp
 from .mcp_stdio import Call, ToolError, text
 from .once import PaidCalls, fingerprint
 from .schemas import (
@@ -45,7 +48,6 @@ from .web import (
     REDIRECTS,
     NoAnswer,
     NotSent,
-    Reply,
     download,
     multipart,
     save_stream,
@@ -53,12 +55,12 @@ from .web import (
 )
 
 MIB = 1024 * 1024
-INLINE_CHARS = 30_000  # Longer answers go to a file, so they don't flood the conversation.
 HEAD_CHARS = 4_000
 PREVIEW_BYTES = 1 * MIB
 MAX_IMAGE = 20 * MIB
 MAX_IMAGES_TOTAL = 32 * MIB
 MAX_AUDIO = 100 * MIB
+MAX_TEXTS = 4 * MIB  # About a million tokens, more than most models read.
 MAX_VIDEO = 1024 * MIB
 
 IMAGE_SIZES = {"landscape": "1536x1024", "square": "1024x1024", "portrait": "1024x1536"}
@@ -66,6 +68,7 @@ VIDEO_ACTIVE = ("queued", "pending", "in_progress", "processing", "running")
 VIDEO_DONE = ("completed", "succeeded")
 EMBED_BATCH = 128
 REUSED = "This is the answer to the same request made a moment ago; it was not billed again."
+NOTHING_SENT = "Only a price. Nothing was sent to a model or billed."
 
 
 def _required_text(args: dict[str, Any], name: str) -> str:
@@ -108,49 +111,110 @@ class Toolbox:
     # -- chat --------------------------------------------------------------------------
 
     def chat(self, args: dict[str, Any], call: Call) -> Any:
-        prompt = _required_text(args, "prompt")
+        prompt = self._with_files(_required_text(args, "prompt"), args)
         self._guard_hosted(args, args.get("images") or [])
         model = args.get("model") or self.api.settings.chat_model
         images = self._data_urls(args.get("images") or [])
+        if args.get("estimate_only"):
+            return self._chat_price(args, model, prompt, images)
         self.api.headers()  # Stops here when there is no key.
         plan = self.outputs.plan(args.get("save_to"), stamp("chat")) if "save_to" in args else None
-        endpoints = self.api.find_model(model).get("endpoints") or ["chat_completions"]
-        use_responses = "chat_completions" not in endpoints and "responses" in endpoints
-        key = fingerprint("chat", args, images)
+        search = args.get("web_search") is True
+        line, responses = line_up(self.api, model, args.get("fallbacks"), search)
+        key = fingerprint("chat", args, prompt, images)
 
         def work(stop: threading.Event) -> dict[str, Any]:
-            path, body = _chat_request(args, model, prompt, images, use_responses)
-            try:
-                reply = self.api.post_json(path, body, stop)
-            except HttpFailure as exc:
-                if (
-                    exc.status not in (400, 404, 422)
-                    or exc.code != "unsupported_endpoint"
-                    or use_responses
-                ):
-                    raise
-                path, body = _chat_request(args, model, prompt, images, True)
-                reply = self.api.post_json(path, body, stop)
-            result = _read_chat(reply)
+            result = ask(self.api, args, prompt, images, line, responses, stop)
             answer = self.api.settings.redact(result.pop("text"))
+            notes = self._about_answer(result, search)
             if self.hosted:
                 if len(answer) > 1_000_000:
-                    result["note"] = f"{len(answer)} characters; truncated at 1000000 here."
+                    notes.append(f"{len(answer)} characters; truncated at 1000000 here.")
                     answer = answer[:1_000_000]
-                return {"text": answer, "details": result}
-            if plan or len(answer) > INLINE_CHARS:
+            elif plan or len(answer) > INLINE_CHARS:
                 target = plan or self.outputs.plan(None, stamp("chat"))
                 ext = target[2] if target[2] in ("md", "txt", "json") else "md"
                 result["saved_to"] = self.outputs.save(target, answer.encode("utf-8"), ext)
-            if len(answer) > INLINE_CHARS:
-                result["note"] = f"{len(answer)} characters; only the start is shown here."
-                answer = answer[:HEAD_CHARS]
+                if len(answer) > INLINE_CHARS:
+                    notes.append(f"{len(answer)} characters; only the start is shown here.")
+                    answer = answer[:HEAD_CHARS]
+            if notes:
+                result["note"] = " ".join(notes)
             return {"text": answer, "details": result}
 
         call.stage = self.api.settings.redact(f"waiting for {model}")
         done, reused = self.paid.run(key, work, call)
-        details = dict(done["details"], note=REUSED) if reused else done["details"]
+        details = _reused(done["details"]) if reused else done["details"]
         return [text(done["text"] or "(The model returned no text.)"), text(details)]
+
+    def _with_files(self, prompt: str, args: dict[str, Any]) -> str:
+        """The prompt with the text files under it, each below a line with its name."""
+        if self.hosted and args.get("files"):
+            raise ToolError(
+                "files is not available on the hosted server, which reads no paths; put the "
+                "text into the prompt."
+            )
+        parts, total = [prompt], 0
+        for ref in args.get("files") or []:
+            name, words = load_text(ref, MAX_TEXTS)
+            if self.api.settings.key and self.api.settings.key in words:
+                raise ToolError(f"{name} holds the OpenGateway API key, so it was not sent.")
+            total += len(words.encode("utf-8"))
+            if total > MAX_TEXTS:
+                raise ToolError("All text files together may be at most 4 MiB.")
+            parts.append(f"--- {name} ---\n{words}")
+        return "\n\n".join(parts)
+
+    def _chat_price(
+        self, args: dict[str, Any], model: str, prompt: str, images: list[str]
+    ) -> dict[str, Any]:
+        search = args.get("web_search") is True
+        line, _ = line_up(self.api, model, args.get("fallbacks"), search)
+        words = prompt + str(args.get("system") or "")
+        result = self._price(model, words=words)
+        if images:
+            result["note"] = "The pictures are billed as input tokens too and aren't counted here."
+        spare: list[dict[str, Any]] = [{"model": m, "price": self.api.price(m)} for m in line[1:]]
+        if search:
+            for row in (result, *spare):
+                row["web_search"] = search_price(row["model"])
+        return dict(result, if_blocked=spare)
+
+    def _price(
+        self, model: str, *, units: float = 0, size: str = "", words: str = ""
+    ) -> dict[str, Any]:
+        """The answer to ``estimate_only``. ``words`` are what a model billed by tokens reads."""
+        result = {"estimate_only": NOTHING_SENT, "model": model}
+        result.update(self.api.cost(model, units=units, size=size))
+        if words and "price" in result:
+            tokens = about_tokens(words)
+            read = self.api.cost(model, usage={"input_tokens": tokens})
+            if "estimated_cost_usd" in read:
+                result["about_input_tokens"] = tokens
+                result["estimated_input_cost_usd"] = read["estimated_cost_usd"]
+        return result
+
+    def _about_answer(self, result: dict[str, Any], search: bool) -> list[str]:
+        """Add the cost to ``result`` and return what the user should hear about it."""
+        notes, model = [result.pop("note", "")], str(result["model"])
+        if "cost_usd" not in result:
+            usage = {"input_tokens": result.get("tokens_in")}
+            usage["output_tokens"] = result.get("tokens_out")
+            result.update(self.api.cost(model, usage=usage))
+        if result.get("instead_of"):
+            asked = result["instead_of"]
+            notes.append(
+                f"{asked} could not answer, so {model} did, at {self.api.price(model)} instead "
+                f"of {self.api.price(asked)}. Tell the user."
+            )
+        if search and not result.get("searches") and not result.get("sources"):
+            notes.append("Nothing shows that the model searched the web; don't call this current.")
+        elif search and "cost_usd" not in result:
+            notes.append(
+                f"The estimate leaves out the web search: {search_price(model)}. "
+                f"opengateway_generation_cost with {result.get('id')} shows the total."
+            )
+        return [note for note in notes if note]
 
     def _data_urls(self, refs: list[str]) -> list[str]:
         """Images as data URLs, within OpenGateway's limits for one request."""
@@ -168,6 +232,8 @@ class Toolbox:
     def speak(self, args: dict[str, Any], call: Call) -> Any:
         words = _required_text(args, "text")
         self._guard_hosted(args)
+        if args.get("estimate_only"):
+            return self._price(args.get("model") or TTS_MODEL, units=len(words))
         self.api.headers()
         plan = None if self.hosted else self.outputs.plan(args.get("save_to"), stamp("speech"))
         formats = {"mp3": "mp3", "wav": "wav", "flac": "flac", "opus": "opus", "ogg": "opus"}
@@ -193,6 +259,8 @@ class Toolbox:
                 "voice": body["voice"],
                 "characters": len(words),
             }
+            if body["model"] in UNIT_PRICES:
+                result.update(self.api.cost(body["model"], units=len(words)))
             if self.hosted:
                 result["_audio"] = (base64.b64encode(raw).decode("ascii"), mime)
             else:
@@ -215,15 +283,20 @@ class Toolbox:
 
     def transcribe(self, args: dict[str, Any], call: Call) -> Any:
         self._guard_hosted(args, args.get("audio"))
-        self.api.headers()
         raw, name, mime = load_media(args["audio"], ("audio/", "video/"), MAX_AUDIO)
+        if args.get("estimate_only"):
+            return self._price(args.get("model") or STT_MODEL)
+        self.api.headers()
         plan = self.outputs.plan(args.get("save_to"), stamp("transcript"))
         fields = {"model": args.get("model") or STT_MODEL}
         fields.update({k: args[k] for k in ("language", "prompt") if args.get(k)})
 
         def work(stop: threading.Event) -> dict[str, Any]:
             body, kind = multipart(fields, [("file", name, raw, mime)])
-            payload = paid_json(self.api.post_paid("/audio/transcriptions", body, kind, stop))
+            reply = self.api.post_paid(
+                "/audio/transcriptions", body, kind, stop, model=fields["model"]
+            )
+            payload = paid_json(reply)
             if not isinstance(payload.get("text"), str):
                 raise Unanswered("it had no transcript")
             words = self.api.settings.redact(payload["text"])
@@ -261,11 +334,14 @@ class Toolbox:
     ) -> Any:
         prompt = _required_text(args, "prompt")
         self._guard_hosted(args)
-        self.api.headers()
         size = args.get("size") or "landscape"
         size = IMAGE_SIZES.get(size, size)
         if size != "auto" and not re.fullmatch(r"\d{2,5}x\d{2,5}", size):
             raise ToolError("size must be landscape, square, portrait, auto or WIDTHxHEIGHT.")
+        if args.get("estimate_only"):
+            model = args.get("model") or self.api.settings.image_model
+            return self._price(model, units=args.get("n") or 1, words=prompt)
+        self.api.headers()
         plan = None if self.hosted else self.outputs.plan(args.get("save_to"), stamp("image"))
         fields: dict[str, Any] = {
             "model": args.get("model") or self.api.settings.image_model,
@@ -283,7 +359,9 @@ class Toolbox:
             if sources:
                 files = [("image", name, raw, mime) for raw, name, mime in sources]
                 body, kind = multipart(fields, files)
-                reply = self.api.post_paid("/images/edits", body, kind, stop)
+                reply = self.api.post_paid(
+                    "/images/edits", body, kind, stop, model=fields["model"]
+                )
             else:
                 reply = self.api.post_json("/images/generations", fields, stop)
             payload = paid_json(reply)
@@ -325,8 +403,11 @@ class Toolbox:
                     notes.append(f"Some items could not be saved: {'; '.join(problems)}.")
                 notes.append("Already billed; do not reorder the saved picture(s).")
                 result["warning"] = " ".join(notes)
-            if isinstance(payload.get("usage"), dict):
-                result["usage"] = payload["usage"]
+            usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+            if usage:
+                result["usage"] = usage
+            if fields["model"] in UNIT_PRICES or usage.get("cost") is not None:
+                result.update(self.api.cost(fields["model"], units=len(items), usage=usage))
             return result
 
         call.stage = "making the picture"
@@ -409,19 +490,21 @@ class Toolbox:
 
     def _finish(self, key: str, work: Any, call: Call) -> list[dict[str, Any]]:
         result, reused = self.paid.run(key, work, call)
-        return [text(dict(result, note=REUSED) if reused else result)]
+        return [text(_reused(result) if reused else result)]
 
     # -- video -------------------------------------------------------------------------
 
     def start_video(self, args: dict[str, Any], call: Call) -> Any:
         self._guard_hosted(args, args.get("image"))
         prompt = _required_text(args, "prompt")
-        self.api.headers()
         ratio, resolution = args.get("aspect_ratio") or "16:9", args.get("resolution") or "768p"
         seconds = args.get("seconds") or 6
         size = VIDEO_SIZES[ratio][resolution]
         model = args.get("model") or VIDEO_MODEL
         image = load_media(args["image"], ("image/",), MAX_IMAGE) if args.get("image") else None
+        if args.get("estimate_only"):
+            return self._price(model, units=seconds, size=resolution)
+        self.api.headers()
         fields: dict[str, Any] = {
             "model": model,
             "prompt": prompt,
@@ -430,7 +513,7 @@ class Toolbox:
         }
         key = fingerprint("video", fields, image[0] if image else b"")
         new_take = args.get("new_take") is True
-        cost = self._video_cost(model, resolution, seconds)
+        cost = self.api.cost(model, units=seconds, size=resolution).get("estimated_cost_usd")
         redact = self.api.settings.redact
         about = {
             "key": key, "model": redact(model), "prompt": redact(prompt)[:200], "seconds": seconds,
@@ -444,7 +527,7 @@ class Toolbox:
                 if image:
                     files = [("input_reference", image[1], image[0], image[2])]
                     body, kind = multipart(fields, files)
-                    reply = self.api.post_paid("/videos", body, kind, stop)
+                    reply = self.api.post_paid("/videos", body, kind, stop, model=model)
                 else:
                     reply = self.api.post_json("/videos", fields, stop)
                 payload = paid_json(reply)
@@ -483,17 +566,6 @@ class Toolbox:
             and not value.startswith("unconfirmed-")
             and self.api.settings.key not in value
         )
-
-    def _video_cost(self, model: str, resolution: str, seconds: int) -> Optional[float]:
-        pricing = self.api.find_model(model).get("pricing")
-        rates = pricing.get("video_per_second") if isinstance(pricing, dict) else None
-        for size, price in rates.items() if isinstance(rates, dict) else ():
-            if size.lower() == resolution.lower():
-                try:
-                    return round(float(price) * seconds, 4)
-                except (TypeError, ValueError):
-                    pass
-        return None
 
     def video_status(self, args: dict[str, Any], call: Call) -> Any:
         self._guard_hosted(args)
@@ -647,7 +719,6 @@ class Toolbox:
         self._guard_hosted(args, args.get("images") or [], args.get("video_frames") or [])
         state = _structured(_required_text(args, "content"))
         questions = _questions(args["questions"])
-        self.api.headers()
         images = self._data_urls(args.get("images") or [])
         frames = self._data_urls(args.get("video_frames") or [])
         body: dict[str, Any] = {
@@ -660,6 +731,10 @@ class Toolbox:
             body["images"] = images
         if frames:
             body["videos"] = [{"frames": frames, "fps": args.get("fps") or 1.0}]
+        if args.get("estimate_only"):
+            words = args["content"] + json.dumps(questions, ensure_ascii=False)
+            return self._price(body["model"], words=words)
+        self.api.headers()
 
         def work(stop: threading.Event) -> dict[str, Any]:
             payload = paid_json(self.api.post_json("/decisions", body, stop))
@@ -682,8 +757,10 @@ class Toolbox:
             raise ToolError("Give either texts, or query with documents, not both.")
         if not texts and not (query and documents):
             raise ToolError("Give texts to embed, or query with documents to rank them.")
-        self.api.headers()
         model = args.get("model") or EMBED_MODEL
+        if args.get("estimate_only"):
+            return self._price(model, words="\n".join(texts or [query, *documents]))
+        self.api.headers()
         size = args.get("dimensions")
         plan = self.outputs.plan(args.get("save_to"), stamp("embeddings"))
         key = fingerprint("embed", args)
@@ -795,161 +872,11 @@ class Toolbox:
         return "\n".join([f"{len(rows)} models {whose}:"] + lines)
 
 
-# --- chat requests -----------------------------------------------------------------------
-
-
-def _chat_request(
-    args: dict[str, Any], model: str, prompt: str, images: list[str], use_responses: bool
-) -> tuple[str, dict[str, Any]]:
-    body: dict[str, Any] = {"model": model, "stream": True}
-    if args.get("temperature") is not None:
-        body["temperature"] = args["temperature"]
-    limit, effort = args.get("max_output_tokens"), args.get("reasoning_effort")
-    if use_responses:
-        parts = [{"type": "input_image", "image_url": url} for url in images]
-        parts.append({"type": "input_text", "text": prompt})
-        body["input"] = [{"type": "message", "role": "user", "content": parts}]
-        if args.get("system"):
-            body["instructions"] = args["system"]
-        if limit:
-            body["max_output_tokens"] = limit
-        if effort:
-            body["reasoning"] = {"effort": effort}
-        if args.get("json"):
-            body["text"] = {"format": {"type": "json_object"}}
-        return "/responses", body
-    content: Any = prompt
-    if images:
-        content = [{"type": "image_url", "image_url": {"url": url}} for url in images]
-        content.append({"type": "text", "text": prompt})
-    body["messages"] = [{"role": "user", "content": content}]
-    if args.get("system"):
-        body["messages"].insert(0, {"role": "system", "content": args["system"]})
-    body["stream_options"] = {"include_usage": True}
-    if limit:
-        body["max_completion_tokens"] = limit
-    if effort:
-        body["reasoning_effort"] = effort
-    if args.get("json"):
-        body["response_format"] = {"type": "json_object"}
-    return "/chat/completions", body
-
-
-def _events(reply: Reply) -> Iterator[dict[str, Any]]:
-    """The JSON payloads of an event stream; a plain JSON answer counts as one event."""
-    if reply.content_type != "text/event-stream":
-        payload = reply.json()
-        if isinstance(payload, dict):
-            yield payload
-        return
-    for line in reply.lines():
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if data == "[DONE]":
-            yield {"done": True}
-            return
-        try:
-            payload = json.loads(data)
-        except ValueError:
-            continue
-        if isinstance(payload, dict):
-            yield payload
-
-
-def _read_chat(reply: Reply) -> dict[str, Any]:
-    """Collect a streamed answer of either endpoint."""
-    said: list[str] = []
-    facts: dict[str, Any] = {}
-    ended, trouble = False, ""
-    try:
-        with reply:
-            for event in _events(reply):
-                kind = str(event.get("type") or "")
-                error = event.get("error")
-                if error or kind in ("error", "response.failed"):
-                    error = error or (event.get("response") or {}).get("error") or event
-                    message = error.get("message") if isinstance(error, dict) else error
-                    trouble = str(message or "the model failed")[:400]
-                    break
-                if event.get("done"):
-                    ended = True
-                    break
-                if kind.startswith("response.") or event.get("object") == "response":
-                    ended = _read_response_event(event, kind, said, facts) or ended
-                else:
-                    ended = _read_chat_event(event, said, facts) or ended
-    except NoAnswer as exc:
-        trouble = str(exc)
-    if trouble or not ended or not (said or facts.get("finish")):
-        found = "".join(said)
-        lookup = facts.get("id") and f" opengateway_generation_cost with {facts['id']} shows it."
-        parts = [f"The answer broke off ({trouble or 'the stream ended early'})."]
-        parts.append(f"It may already have been billed, so it was not asked again.{lookup or ''}")
-        if found:
-            parts.append(f"Received so far:\n{found[:INLINE_CHARS]}")
-        raise ToolError(" ".join(parts))
-    facts["text"] = "".join(said)
-    if facts.get("finish") in ("length", "max_output_tokens"):
-        facts["note"] = "Cut off at the token limit; raise max_output_tokens if it matters."
-    return facts
-
-
-def _usage(usage: Any, facts: dict[str, Any]) -> None:
-    if not isinstance(usage, dict):
-        return
-    facts["tokens_in"] = usage.get("prompt_tokens", usage.get("input_tokens"))
-    facts["tokens_out"] = usage.get("completion_tokens", usage.get("output_tokens"))
-    if usage.get("cost") is not None:
-        facts["cost_usd"] = usage["cost"]
-
-
-def _read_chat_event(event: dict[str, Any], said: list[str], facts: dict[str, Any]) -> bool:
-    ended = False
-    for name in ("id", "model"):
-        if event.get(name):
-            facts[name] = event[name]
-    _usage(event.get("usage"), facts)
-    for choice in event.get("choices") or []:
-        part = choice.get("delta") or choice.get("message") or {}
-        content = part.get("content")
-        if isinstance(content, list):
-            content = "".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
-        if content:
-            said.append(str(content))
-        if choice.get("finish_reason"):
-            facts["finish"] = choice["finish_reason"]
-            ended = True
-    return ended
-
-
-def _read_response_event(
-    event: dict[str, Any], kind: str, said: list[str], facts: dict[str, Any]
-) -> bool:
-    if kind == "response.output_text.delta":
-        said.append(str(event.get("delta") or ""))
-        return False
-    response = event.get("response") if kind else event
-    if not isinstance(response, dict):
-        return False
-    for name in ("id", "model"):
-        if response.get(name):
-            facts[name] = response[name]
-    if kind not in ("", "response.completed", "response.incomplete"):
-        return False
-    _usage(response.get("usage"), facts)
-    facts["finish"] = response.get("status") or "completed"
-    if facts["finish"] == "incomplete":
-        facts["finish"] = (response.get("incomplete_details") or {}).get("reason") or "incomplete"
-    if not said:
-        for item in response.get("output") or []:
-            for part in (item.get("content") or []) if isinstance(item, dict) else []:
-                if isinstance(part, dict) and part.get("type") == "output_text":
-                    said.append(str(part.get("text") or ""))
-    return True
-
-
 # --- small helpers -----------------------------------------------------------------------
+
+
+def _reused(result: dict[str, Any]) -> dict[str, Any]:
+    return dict(result, note=" ".join(filter(None, [result.get("note"), REUSED])))
 
 
 def _voice_for(words: str) -> str:

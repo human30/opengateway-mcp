@@ -3,12 +3,17 @@
 // caller's own key (Authorization: Bearer, or X-OpenGateway-Key); keyless
 // tool calls are rejected and nothing is billed to the host. Keys are used
 // only for that request's upstream call to apis.opengateway.ai, never logged
-// or stored. Tool definitions come from tools.js, generated from the
-// Python server's schemas (scripts/opengateway_mcp/schemas.py).
+// or stored. Tool definitions come from tools.js, which build_tools.py writes
+// from the Python server's schemas (scripts/opengateway_mcp/schemas.py).
+import { aboutAnswer, ask, chatPrice, lineUp } from "./chat.js";
+import {
+  DEFAULTS, HttpFailure, MAYBE_BILLED, ToolError, UNIT_PRICES, closeNames, costOf, estimate, priceText, text,
+  unanswered,
+} from "./common.js";
 import TOOLS from "./tools.js";
 
 const BASE = "https://apis.opengateway.ai/v1";
-const VERSION = "0.1.1";
+const VERSION = "0.2.0";
 const LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MODERN = ["2026-07-28"];
 const MAX_BODY = 48 * 1024 * 1024;
@@ -17,6 +22,8 @@ const MAX_IMAGES_TOTAL = 32 * 1024 * 1024;
 const MAX_AUDIO = 64 * 1024 * 1024;
 const MAX_VIDEO_INLINE = 32 * 1024 * 1024;
 const RATE_PER_MINUTE = 60;
+const PAID_TIMEOUT_MS = 300000;
+const ATTEMPTS = 3;
 const INSTRUCTIONS =
   "OpenGateway tools over hosted MCP: chat with many models, text to speech, transcription, " +
   "images, video, judgments, embeddings, balance and prices. This server holds no key; " +
@@ -25,18 +32,10 @@ const INSTRUCTIONS =
   "- After an error or a timeout, read the message before trying again: a request may already have been billed.\n" +
   "- Media goes in as base64 data URLs and results come back inline; there are no file paths.\n" +
   "- Video takes minutes: opengateway_start_video returns a job_id, opengateway_video_status fetches the result. Never start the same video twice.\n" +
+  "- opengateway_chat can search the web (web_search). If a model is blocked another one answers; when the result holds instead_of, tell the user which.\n" +
+  "- Any paid tool with estimate_only returns the price and sends nothing.\n" +
   "- There is no live voice or realtime model on OpenGateway.";
 
-const DEFAULTS = {
-  chat: "deepseek/deepseek-v4.1-flash-eco",
-  image: "sionic-ai/flux-3-image-klein",
-  tts: "sionic-ai/qwen3-tts-1.7b",
-  stt: "sionic-ai/qwen3-asr-1.7b",
-  video: "minimax/MiniMax-H3",
-  decideText: "sionic-ai/decider-4b",
-  decideImage: "sionic-ai/jev-omni",
-  embed: "sionic-ai/comsat-embed-ko-8b-preview",
-};
 const VIDEO_SIZES = {
   "16:9": { "480p": "832x468", "768p": "1344x756", "2K": "2560x1440" },
   "9:16": { "480p": "468x832", "768p": "756x1344", "2K": "1440x2560" },
@@ -55,15 +54,6 @@ const ENDPOINTS = {
   decision: ["decisions"],
   embedding: ["embeddings"],
 };
-const UNIT_PRICES = {
-  "sionic-ai/qwen3-tts-1.7b": "$10 per 1M characters",
-  "sionic-ai/qwen3-asr-1.7b": "$0.002 per minute of audio",
-  "sionic-ai/flux-3-image-klein": "$0.010 per image",
-  "sionic-ai/sensenova-u1.6": "$0.030 per image",
-};
-
-class ToolError extends Error {}
-const text = (v) => ({ type: "text", text: typeof v === "string" ? v : JSON.stringify(v) });
 const rpcError = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
 
 function extractKey(request) {
@@ -76,7 +66,7 @@ function extractKey(request) {
 }
 
 async function sha256(s) {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  const digest = await crypto.subtle.digest("SHA-256", typeof s === "string" ? new TextEncoder().encode(s) : s);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
@@ -156,20 +146,15 @@ function b64encode(raw) {
 
 // --- upstream ----------------------------------------------------------------
 class Api {
-  constructor(key) { this.key = key; }
+  // `keep` lets a paid request end and be remembered after its client has gone.
+  constructor(key, keep = () => {}) { this.key = key; this.keep = keep; }
   redact(s) { return this.key ? String(s).split(this.key).join("[API key]") : String(s); }
-  async fetch(path, init = {}, timeoutMs = 120000) {
-    let reply;
-    try {
-      reply = await fetch(BASE + path, {
-        ...init,
-        headers: { Accept: "*/*", Authorization: `Bearer ${this.key}`, ...(init.headers || {}) },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (e) {
-      throw new ToolError(`OpenGateway could not be reached (${e.name}). It may already have been billed; check before repeating.`);
-    }
-    return reply;
+  fetch(path, init, timeoutMs) {
+    return fetch(BASE + path, {
+      ...init,
+      headers: { Accept: "*/*", Authorization: `Bearer ${this.key}`, ...(init.headers || {}) },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
   }
   async failure(reply, paid = true) {
     let code = "", message = "no explanation";
@@ -182,27 +167,62 @@ class Api {
     const hints = {
       invalid_api_key: "The key is wrong, disabled or deleted; the user must enter a valid one.",
       model_access_denied: "This key may not use that model; allow it in the OpenGateway console or choose one from opengateway_models.",
+      model_not_found: "Copy an exact ID from opengateway_models.",
       insufficient_balance: "The balance is used up; opengateway_credits shows it.",
     };
-    let said = `OpenGateway answered HTTP ${reply.status}${code ? ` (${code})` : ""}: ${this.redact(message).slice(0, 400)}`;
-    if (hints[code]) said += ` ${hints[code]}`;
-    if (paid && ![400, 401, 402, 403, 404, 405, 413, 415, 422].includes(reply.status))
-      said += " It was not sent again, because it may already have been billed.";
-    return new ToolError(said);
+    const status = reply.status, said = this.redact(message).slice(0, 400);
+    const rejected = [400, 401, 402, 403, 404, 405, 413, 415, 422].includes(status);
+    const maybeBilled = paid && !rejected && !turnedAway(status, code);
+    let full = `OpenGateway answered HTTP ${status}${code ? ` (${code})` : ""}: ${said}`;
+    if (hints[code]) full += ` ${hints[code]}`;
+    if (maybeBilled) full += ` ${MAYBE_BILLED}`;
+    return new HttpFailure(full, { status, code, maybeBilled, said });
+  }
+  // A free, read-only request.
+  async get(path, timeoutMs = 30000) {
+    try { return await this.fetch(path, {}, timeoutMs); }
+    catch (e) { throw new ToolError(`OpenGateway could not be reached (${e.name}). Try again later.`); }
   }
   async getJson(path) {
-    const reply = await this.fetch(path, {}, 30000);
+    const reply = await this.get(path);
     if (!reply.ok) throw await this.failure(reply, false);
     return reply.json();
   }
+  // Send a billable request, as JSON or as a form, and return its 2xx answer. It goes out again
+  // only after an answer that says it was turned away before it started.
+  async post(path, body) {
+    const form = body instanceof FormData;
+    const init = { method: "POST", body: form ? body : JSON.stringify(body) };
+    if (!form) init.headers = { "Content-Type": "application/json" };
+    for (let attempt = 1; ; attempt++) {
+      let reply;
+      try { reply = await this.fetch(path, init, PAID_TIMEOUT_MS); }
+      catch (e) { throw unanswered(e.name); }
+      if (reply.ok) return reply;
+      const failure = await this.failure(reply);
+      if (attempt === ATTEMPTS || !turnedAway(failure.status, failure.code)) {
+        if (failure.code === "model_not_found") {
+          const known = await this.models().catch(() => []);
+          const names = closeNames(String(form ? body.get("model") : body.model), known.map((m) => m.id));
+          if (names.length) failure.message += ` Close to it: ${names.join(", ")}.`;
+        }
+        throw failure;
+      }
+      const wait = Math.min(10, Math.max(attempt, parseFloat(reply.headers.get("Retry-After")) || 0));
+      await new Promise((r) => setTimeout(r, wait * 1000));
+    }
+  }
   async postJson(path, body) {
-    const reply = await this.fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!reply.ok) throw await this.failure(reply);
-    return reply;
+    const reply = await this.post(path, body);
+    let payload;
+    try { payload = await reply.json(); } catch (e) { throw unanswered(e.name); }
+    if (!payload || typeof payload !== "object" || payload.error) throw unanswered("the answer had an unexpected form");
+    return payload;
+  }
+  // The catalog entry, or just the ID when the catalog can't be read or doesn't list it.
+  async entry(model) {
+    const found = (await this.models().catch(() => [])).find((m) => m.id === model);
+    return found ? { ...found, listed: true } : { id: model };
   }
   async models(publicCatalog = false) {
     const cache = caches.default;
@@ -212,7 +232,7 @@ class Api {
     if (hit) return hit.json();
     const reply = publicCatalog
       ? await fetch(BASE + "/models", { signal: AbortSignal.timeout(30000) })
-      : await this.fetch("/models", {}, 30000);
+      : await this.get("/models");
     if (!reply.ok) throw await this.failure(reply, false);
     const payload = await reply.json();
     const items = (payload.data || []).filter((m) => m && m.id);
@@ -222,6 +242,10 @@ class Api {
     return items;
   }
 }
+
+// The answers that OpenGateway documents as "rejected before it started".
+const turnedAway = (status, code) => (status === 529 && code === "overloaded") ||
+  (status === 429 && code === "concurrency_limit_exceeded") || (status === 503 && code === "budget_unavailable");
 
 // Duplicate-payment guard: same key + same paid request within an hour
 // returns the first result instead of billing again (per colo, best effort).
@@ -234,25 +258,14 @@ async function dedupe(api, tool, args, work) {
     const saved = await hit.json();
     return [...saved, text("This is the answer to the same request made a moment ago; it was not billed again.")];
   }
-  const result = await work();
-  await cache.put(cacheKey, new Response(JSON.stringify(result), {
-    headers: { "Cache-Control": "max-age=3600", "Content-Type": "application/json" },
-  })).catch(() => {});
-  return result;
-}
-
-function priceText(model) {
-  const pricing = model.pricing || {};
-  const seconds = pricing.video_per_second;
-  if (seconds && Object.keys(seconds).length)
-    return Object.entries(seconds).map(([size, p]) => `$${p} per second at ${size}`).join(", ");
-  const prompt = parseFloat(pricing.prompt) || 0, completion = parseFloat(pricing.completion) || 0;
-  if (prompt || completion) {
-    let s = `$${(prompt * 1e6).toFixed(4).replace(/0+$/, "").replace(/\.$/, "")} in`;
-    if (completion) s += `, $${(completion * 1e6).toFixed(4).replace(/0+$/, "").replace(/\.$/, "")} out`;
-    return s + " per 1M tokens" + (pricing.discount_percent ? ` (${pricing.discount_percent}% off included)` : "");
-  }
-  return UNIT_PRICES[model.id] || `not in the catalog; see https://opengateway.ai/models/${model.id}`;
+  const running = work().then(async (result) => {
+    await cache.put(cacheKey, new Response(JSON.stringify(result), {
+      headers: { "Cache-Control": "max-age=3600", "Content-Type": "application/json" },
+    })).catch(() => {});
+    return result;
+  });
+  api.keep(running.catch(() => {}));
+  return running;
 }
 
 function requiredText(args, name) {
@@ -267,68 +280,15 @@ const HANDLERS = {
     const prompt = requiredText(args, "prompt");
     const model = args.model || DEFAULTS.chat;
     const images = dataUrls(args.images);
+    if (args.estimate_only) return [text(await chatPrice(api, args, model, prompt, images))];
+    const line = await lineUp(api, model, args);
     return dedupe(api, "chat", args, async () => {
-      const catalog = await api.models().catch(() => []);
-      const entry = catalog.find((m) => m.id === model) || {};
-      const endpoints = entry.endpoints || ["chat_completions"];
-      const useResponses = !endpoints.includes("chat_completions") && endpoints.includes("responses");
-      const build = (responses) => {
-        const body = { model, stream: true };
-        if (args.temperature != null) body.temperature = args.temperature;
-        if (responses) {
-          const parts = images.map((url) => ({ type: "input_image", image_url: url }));
-          parts.push({ type: "input_text", text: prompt });
-          body.input = [{ type: "message", role: "user", content: parts }];
-          if (args.system) body.instructions = args.system;
-          if (args.max_output_tokens) body.max_output_tokens = args.max_output_tokens;
-          if (args.reasoning_effort) body.reasoning = { effort: args.reasoning_effort };
-          if (args.json) body.text = { format: { type: "json_object" } };
-          return ["/responses", body];
-        }
-        let content = prompt;
-        if (images.length) {
-          content = images.map((url) => ({ type: "image_url", image_url: { url } }));
-          content.push({ type: "text", text: prompt });
-        }
-        body.messages = [{ role: "user", content }];
-        if (args.system) body.messages.unshift({ role: "system", content: args.system });
-        body.stream_options = { include_usage: true };
-        if (args.max_output_tokens) body.max_completion_tokens = args.max_output_tokens;
-        if (args.reasoning_effort) body.reasoning_effort = args.reasoning_effort;
-        if (args.json) body.response_format = { type: "json_object" };
-        return ["/chat/completions", body];
-      };
-      let [path, body] = build(useResponses);
-      let reply = await api.postJson(path, body);
-      let answer = "", usage = null, generationId = null;
-      const raw = await reply.text();
-      for (const line of raw.split("\n")) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const data = trimmed.slice(5).trim();
-        if (!data || data === "[DONE]") continue;
-        let event;
-        try { event = JSON.parse(data); } catch { continue; }
-        generationId = event.id || generationId;
-        if (event.usage) usage = event.usage;
-        const delta = event.choices?.[0]?.delta?.content;
-        if (typeof delta === "string") answer += delta;
-        if (event.type === "response.output_text.delta" && typeof event.delta === "string")
-          answer += event.delta;
-        if (event.response?.usage) usage = event.response.usage;
-      }
-      if (!answer && raw.trim().startsWith("{")) {
-        try {
-          const payload = JSON.parse(raw);
-          answer = payload.choices?.[0]?.message?.content || payload.output_text || "";
-          usage = payload.usage || usage;
-          generationId = payload.id || generationId;
-        } catch { /* leave empty */ }
-      }
-      answer = api.redact(answer);
-      const details = { model, usage, generation_id: generationId };
+      const facts = await ask(api, args, prompt, images, line);
+      const details = await aboutAnswer(api, facts, args);
+      let answer = api.redact(facts.text);
       if (answer.length > 1000000) {
-        details.note = `${answer.length} characters; truncated at 1000000 here.`;
+        const note = `${answer.length} characters; truncated at 1000000 here.`;
+        details.note = [details.note, note].filter(Boolean).join(" ");
         answer = answer.slice(0, 1000000);
       }
       return [text(answer || "(The model returned no text.)"), text(details)];
@@ -337,6 +297,8 @@ const HANDLERS = {
 
   async opengateway_text_to_speech(api, args) {
     const words = requiredText(args, "text");
+    const units = [...words].length;
+    if (args.estimate_only) return [text(estimate(await api.entry(args.model || DEFAULTS.tts), { units }))];
     return dedupe(api, "speech", args, async () => {
       const body = {
         model: args.model || DEFAULTS.tts,
@@ -348,29 +310,30 @@ const HANDLERS = {
         response_format: args.format || "mp3",
       };
       if (args.speed != null && args.speed !== 1) body.speed = args.speed;
-      const reply = await api.postJson("/audio/speech", body);
-      const raw = new Uint8Array(await reply.arrayBuffer());
+      const reply = await api.post("/audio/speech", body);
+      let raw;
+      try { raw = new Uint8Array(await reply.arrayBuffer()); } catch (e) { throw unanswered(e.name); }
       const mime = sniff(raw);
-      if (!mime.startsWith("audio/")) throw new ToolError("No audio came back; it may already have been billed.");
+      if (!mime.startsWith("audio/")) throw unanswered("no audio came back");
       return [
         { type: "audio", data: b64encode(raw), mimeType: mime },
-        text({ model: body.model, voice: body.voice, characters: words.length }),
+        text({ model: body.model, voice: body.voice, characters: units,
+          ...(UNIT_PRICES[body.model] ? costOf({ id: body.model }, { units }) : {}) }),
       ];
     });
   },
 
   async opengateway_transcribe(api, args) {
     const { raw, mime, name } = loadMedia(args.audio, ["audio/", "video/"], MAX_AUDIO);
-    return dedupe(api, "transcribe", { ...args, audio: await sha256(b64encode(raw.slice(0, 65536))) + raw.length }, async () => {
+    if (args.estimate_only) return [text(estimate(await api.entry(args.model || DEFAULTS.stt)))];
+    return dedupe(api, "transcribe", { ...args, audio: await sha256(raw) }, async () => {
       const form = new FormData();
       form.set("model", args.model || DEFAULTS.stt);
       if (args.language) form.set("language", args.language);
       if (args.prompt) form.set("prompt", args.prompt);
       form.set("file", new Blob([raw], { type: mime }), name);
-      const reply = await api.fetch("/audio/transcriptions", { method: "POST", body: form });
-      if (!reply.ok) throw await api.failure(reply);
-      const payload = await reply.json();
-      if (typeof payload.text !== "string") throw new ToolError("It had no transcript; it may already have been billed.");
+      const payload = await api.postJson("/audio/transcriptions", form);
+      if (typeof payload.text !== "string") throw unanswered("it had no transcript");
       const words = api.redact(payload.text);
       return [text({ model: form.get("model"), characters: words.length, text: words })];
     });
@@ -392,22 +355,22 @@ const HANDLERS = {
     const size = (VIDEO_SIZES[ratio] || {})[resolution];
     if (!size) throw new ToolError("Unknown aspect_ratio/resolution combination.");
     const image = args.image ? loadMedia(args.image, ["image/"], MAX_IMAGE) : null;
+    const entry = await api.entry(model);
+    if (args.estimate_only) return [text(estimate(entry, { units: seconds, size: resolution }))];
     const work = async () => {
-      let reply;
+      let body = { model, prompt, seconds, size };
       if (image) {
         const form = new FormData();
         form.set("model", model); form.set("prompt", prompt);
         form.set("seconds", String(seconds)); form.set("size", size);
         form.set("input_reference", new Blob([image.raw], { type: image.mime }), image.name);
-        reply = await api.fetch("/videos", { method: "POST", body: form });
-      } else {
-        reply = await api.postJson("/videos", { model, prompt, seconds, size });
+        body = form;
       }
-      if (!reply.ok) throw await api.failure(reply);
-      const payload = await reply.json();
-      if (!payload.id) throw new ToolError("It had no usable job ID; it may already have been billed.");
+      const payload = await api.postJson("/videos", body);
+      if (!payload.id) throw unanswered("it had no usable job ID");
       return [text({
         job_id: payload.id, status: payload.status || "queued", model, seconds, resolution,
+        ...costOf(entry, { units: seconds, size: resolution }),
         next: "Rendering takes minutes. Call opengateway_video_status with this job_id; never start the same video again.",
       })];
     };
@@ -421,7 +384,7 @@ const HANDLERS = {
     const deadline = Date.now() + Math.min(args.wait_seconds ?? 45, 120) * 1000;
     let job = null, status = "unknown";
     while (true) {
-      const reply = await api.fetch(`/videos/${encodeURIComponent(jobId)}`, {}, 30000);
+      const reply = await api.get(`/videos/${encodeURIComponent(jobId)}`);
       if (reply.ok) {
         job = await reply.json();
         status = String(job.status || "unknown").toLowerCase();
@@ -440,7 +403,7 @@ const HANDLERS = {
     if (!["completed", "succeeded"].includes(status))
       return [text({ job_id: jobId, status, progress: job.progress ?? null,
         next: "Still rendering. Ask again in a minute; don't start it again." })];
-    const reply = await api.fetch(`/videos/${encodeURIComponent(jobId)}/content`, {}, 120000);
+    const reply = await api.get(`/videos/${encodeURIComponent(jobId)}/content`, 120000);
     if (!reply.ok) throw await api.failure(reply, false);
     const raw = new Uint8Array(await reply.arrayBuffer());
     if (raw.length > MAX_VIDEO_INLINE)
@@ -455,22 +418,24 @@ const HANDLERS = {
   async opengateway_decide(api, args) {
     const content = requiredText(args, "content");
     let state;
-    try { state = JSON.parse(content); } catch { state = content; }
+    // Objects and arrays go in as such, so that questions can point at fields.
+    try { state = /^\s*[{[]/.test(content) ? JSON.parse(content) : content; } catch { state = content; }
     const images = dataUrls(args.images);
     const frames = dataUrls(args.video_frames);
+    const questions = typedQuestions(args.questions);
+    const model = args.model || (images.length || frames.length ? DEFAULTS.decideImage : DEFAULTS.decideText);
+    if (args.estimate_only)
+      return [text(estimate(await api.entry(model), { words: content + JSON.stringify(questions) }))];
     return dedupe(api, "decide", args, async () => {
-      const body = {
-        model: args.model || (images.length || frames.length ? DEFAULTS.decideImage : DEFAULTS.decideText),
-        state,
-        questions: args.questions,
-      };
+      const body = { model, state, questions };
       if (images.length) body.images = images;
       if (frames.length) body.videos = [{ frames, fps: args.fps || 1.0 }];
-      const reply = await api.postJson("/decisions", body);
-      const payload = await reply.json();
-      if (!payload.answers || typeof payload.answers !== "object")
-        throw new ToolError("It had no answers; it may already have been billed.");
-      return [text({ answers: payload.answers, model: payload.model || body.model, usage: payload.usage || {} })];
+      const payload = await api.postJson("/decisions", body);
+      if (!Object.keys(questions).every((name) => payload.answers && name in payload.answers))
+        throw unanswered("it had no answers");
+      const answers = Object.fromEntries(Object.entries(payload.answers).map(([name, value]) => [name,
+        value?.type === "noul" ? { type: "yes_no", probability_of_yes: value.noul } : value]));
+      return [text({ answers, model: payload.model || body.model, usage: payload.usage || {} })];
     });
   },
 
@@ -479,17 +444,18 @@ const HANDLERS = {
     if (texts && (query || documents)) throw new ToolError("Give either texts, or query with documents, not both.");
     if (!texts && !(query && documents)) throw new ToolError("Give texts to embed, or query with documents to rank them.");
     const model = args.model || DEFAULTS.embed;
+    if (args.estimate_only)
+      return [text(estimate(await api.entry(model), { words: (texts || [query, ...documents]).join("\n") }))];
     return dedupe(api, "embed", args, async () => {
       const vectors = async (input, kind) => {
         const out = [];
         for (let i = 0; i < input.length; i += 128) {
           const body = { model, input: input.slice(i, i + 128), input_type: kind };
           if (args.dimensions) body.dimensions = args.dimensions;
-          const reply = await api.postJson("/embeddings", body);
-          const payload = await reply.json();
+          const payload = await api.postJson("/embeddings", body);
           const items = [...(payload.data || [])].sort((a, b) => a.index - b.index);
           if (items.length !== body.input.length)
-            throw new ToolError("The vectors had an unexpected form; it may already have been billed.");
+            throw unanswered("the vectors had an unexpected form");
           out.push(...items.map((item) => item.embedding));
         }
         return out;
@@ -522,7 +488,7 @@ const HANDLERS = {
   async opengateway_generation_cost(api, args) {
     const id = requiredText(args, "generation_id").trim();
     for (let attempt = 0; attempt < 4; attempt++) {
-      const reply = await api.fetch(`/generation?id=${encodeURIComponent(id)}`, {}, 30000);
+      const reply = await api.get(`/generation?id=${encodeURIComponent(id)}`);
       if (reply.ok) {
         const payload = await reply.json();
         return [text(payload.data && typeof payload.data === "object" ? payload.data : { answer: payload })];
@@ -554,6 +520,33 @@ const HANDLERS = {
   },
 };
 
+// The questions as OpenGateway's Decisions API wants them, by their id.
+function typedQuestions(asked) {
+  const questions = Object.create(null);
+  for (const item of asked) {
+    const name = item.id.trim();
+    if (!name || name in questions) throw new ToolError("Every question needs its own non-empty id.");
+    const question = { instructions: item.question };
+    if (item.type === "yes_no") {
+      question.type = "noul";
+      if (item.yes_means || item.no_means)
+        question.criteria = { true: item.yes_means ?? null, false: item.no_means ?? null };
+    } else if (item.type === "choice") {
+      question.type = "choice";
+      question.criteria = Object.fromEntries((item.options || []).map((o) => [o.name, o.description ?? null]));
+      if (Object.keys(question.criteria).length < 2)
+        throw new ToolError(`Question ${name} is a choice, so it needs two or more options.`);
+    } else {
+      question.type = "score";
+      question.criteria = item.levels || [];
+      if (question.criteria.length < 2)
+        throw new ToolError(`Question ${name} is a score, so it needs two or more levels.`);
+    }
+    questions[name] = question;
+  }
+  return questions;
+}
+
 async function imageTool(api, args, sources) {
   const prompt = requiredText(args, "prompt");
   const sizes = { landscape: "1536x1024", square: "1024x1024", portrait: "1024x1536" };
@@ -563,18 +556,19 @@ async function imageTool(api, args, sources) {
   const fields = { model: args.model || DEFAULTS.image, prompt, size };
   if (args.format) fields.output_format = args.format;
   for (const k of ["quality", "background", "n"]) if (args[k]) fields[k] = args[k];
-  return dedupe(api, "image", { ...args, images: undefined, src: sources.map((s) => s.raw.length) }, async () => {
-    let reply;
+  if (args.estimate_only)
+    return [text(estimate(await api.entry(fields.model), { units: args.n || 1, words: prompt }))];
+  const src = await Promise.all(sources.map((s) => sha256(s.raw)));
+  return dedupe(api, "image", { ...args, images: undefined, src }, async () => {
+    let payload;
     if (sources.length) {
       const form = new FormData();
       for (const [k, v] of Object.entries(fields)) form.set(k, String(v));
       for (const s of sources) form.append("image", new Blob([s.raw], { type: s.mime }), s.name);
-      reply = await api.fetch("/images/edits", { method: "POST", body: form });
+      payload = await api.postJson("/images/edits", form);
     } else {
-      reply = await api.postJson("/images/generations", fields);
+      payload = await api.postJson("/images/generations", fields);
     }
-    if (!reply.ok) throw await api.failure(reply);
-    const payload = await reply.json();
     const items = (payload.data || []).filter((i) => i && (i.b64_json || i.url));
     const content = [], problems = [];
     for (const item of items) {
@@ -597,10 +591,12 @@ async function imageTool(api, args, sources) {
       } catch (e) { problems.push(api.redact(e.message)); }
     }
     if (!content.length)
-      throw new ToolError(`No picture came back (${problems.join("; ") || "empty"}); it may already have been billed.`);
+      throw unanswered(problems.join("; ") || "no picture came back");
     const details = { model: fields.model, size: String(payload.size || size) };
     if (problems.length) details.warning = `Some items could not be fetched: ${problems.join("; ")}. Already billed; do not reorder.`;
     if (payload.usage) details.usage = payload.usage;
+    if (UNIT_PRICES[fields.model] || payload.usage?.cost != null)
+      Object.assign(details, costOf({ id: fields.model }, { units: items.length, usage: payload.usage }));
     return [...content, text(details)];
   });
 }
@@ -637,7 +633,7 @@ function checkArguments(schema, value, where = "arguments") {
   return value;
 }
 
-async function handle(message, key) {
+async function handle(message, key, keep) {
   if (!message || typeof message !== "object" || typeof message.method !== "string") {
     if (message && ("result" in message || "error" in message)) return null;
     return rpcError(null, -32600, "Not a JSON-RPC request");
@@ -683,7 +679,7 @@ async function handle(message, key) {
             "This hosted server holds no OpenGateway key. Send your own key as " +
             "'Authorization: Bearer <key>' (or 'X-OpenGateway-Key: <key>'). " +
             "Everything is billed to that key's balance.");
-        const api = new Api(key);
+        const api = new Api(key, keep);
         try {
           const args = checkArguments(tool.inputSchema, params.arguments || {});
           const content = await HANDLERS[tool.name](api, args);
@@ -980,7 +976,7 @@ async function resolveKey(request, env, url) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const json = (status, payload, extra = {}) => new Response(JSON.stringify(payload), {
       status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...extra },
@@ -1024,7 +1020,7 @@ export default {
       return json(400, rpcError(null, -32600, "Batching is not supported."));
     const key = await resolveKey(request, env, url);
     const isCall = message && message.method === "tools/call";
-    const answer = await handle(message, key);
+    const answer = await handle(message, key, (work) => ctx?.waitUntil?.(work));
     if (answer === null) return new Response(null, { status: 202 });
     if (isCall && !key)
       return json(401, answer, { "WWW-Authenticate":

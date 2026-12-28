@@ -45,6 +45,12 @@ _SYSTEM_DIRS = (
     "/System", "/Library", "/Applications", "/private/etc", "/cores", "/opt/homebrew",
 )  # fmt: skip
 _PRIVATE_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".git"})
+_SECRET_NAME = re.compile(
+    r"\.env.*|id_[a-z0-9_]+|(oauth_)?cred(ential)?s.*|\.(netrc|npmrc|pypirc|pgpass|git-credentials)|"
+    r"(mcp_config|auth|secrets?|tokens?)\.(json|ya?ml|toml|ini|txt)|"
+    r".*\.(pem|key|p12|pfx|jks|ppk|kdbx|keychain-db|tfstate)",
+    re.IGNORECASE,
+)
 
 
 def sniff(raw: bytes) -> str:
@@ -137,6 +143,41 @@ def load_media(ref: str, kinds: tuple[str, ...], max_bytes: int) -> tuple[bytes,
     if "." not in name:
         name = f"{name}.{extension(mime)}"
     return raw, name, mime
+
+
+def load_text(ref: str, max_bytes: int) -> tuple[str, str]:
+    """Read ``(file name, text)`` from a local path.
+
+    A text can hold anything, so a file is refused when its place, its name or its content says
+    that it holds secrets. A password in an ordinary file can't be told from other words.
+    """
+    if re.match(r"^(https?|ftp|data):", ref.strip(), re.IGNORECASE):
+        raise ToolError("Web addresses are not read here. Give a file path, or put the text in.")
+    path = _expand(ref.strip())
+    if not os.path.isfile(path):
+        raise ToolError(f"File not found: {path}")
+    real, name = os.path.realpath(path), os.path.basename(path)
+    parts = {part.lower() for part in real.replace("\\", "/").split("/")[:-1]}
+    secret = parts & (_PRIVATE_DIRS | {".config"}) or any(
+        _SECRET_NAME.fullmatch(os.path.basename(place)) for place in (path, real)
+    )
+    raw = b""
+    if not secret:
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read(max_bytes + 1)
+        except OSError as exc:
+            raise ToolError(f"Could not read {path}: {exc.strerror}") from None
+    utf16 = raw[:2] in (b"\xff\xfe", b"\xfe\xff")  # What ">" writes in Windows PowerShell.
+    if len(raw) > max_bytes:
+        raise ToolError(f"{name} is larger than the limit of {mebibytes(max_bytes)}.")
+    try:
+        words = raw.decode("utf-16" if utf16 else "utf-8-sig")
+    except UnicodeDecodeError:
+        raise ToolError(f"{name} is not UTF-8 text, so it was not sent.") from None
+    if secret or "PRIVATE KEY-----" in words:
+        raise ToolError(f"{name} looks like it holds secrets, so it was not sent.")
+    return name, words
 
 
 def data_url(raw: bytes, mime: str) -> str:
