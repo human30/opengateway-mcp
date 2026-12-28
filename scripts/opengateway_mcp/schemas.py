@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from .api import CHAT_FALLBACKS, SEARCH_PRICES, SEARCH_PRICES_DATE
 from .mcp_stdio import Tool
 
 if TYPE_CHECKING:
@@ -44,6 +45,10 @@ PREVIEW = {
     "type": "boolean",
     "description": "Also put the picture itself into the answer when it is under 1 MB. "
     "Default false: the saved file's path is enough for most uses.",
+}
+ESTIMATE = {
+    "type": "boolean",
+    "description": "Only return the price: nothing is sent to a model or billed. Default false.",
 }
 
 
@@ -88,6 +93,7 @@ def build(box: Toolbox) -> list[Tool]:
         },
         "save_to": SAVE_TO,
         "preview": PREVIEW,
+        "estimate_only": ESTIMATE,
     }
     question = {
         "type": "object",
@@ -122,9 +128,11 @@ def build(box: Toolbox) -> list[Tool]:
             "opengateway_chat",
             "Ask a model",
             "Send one prompt, with pictures if needed, to any language model on OpenGateway (GPT, "
-            "Claude, Gemini, DeepSeek, Qwen and more) and return its answer, tokens and cost. "
-            "BILLED per token to the user's OpenGateway balance. The model sees only what you "
-            "pass here, not this conversation.",
+            "Claude, Gemini, DeepSeek, Qwen and more) and return its answer, tokens and cost. It "
+            "can search the web and read text files. BILLED per token to the user's OpenGateway "
+            "balance, and per web search. If the model is blocked, another answers at its own "
+            "price, and the result names it in instead_of. The model sees only what you pass "
+            "here, not this conversation.",
             {
                 "prompt": _string("The whole request, including any context the model needs."),
                 "system": _string("Standing instructions for the model. Optional."),
@@ -133,6 +141,32 @@ def build(box: Toolbox) -> list[Tool]:
                     "opengateway_models with use_for=chat lists them with prices."
                 ),
                 "images": _strings("Absolute paths of pictures the model should see.", 1, 16),
+                "files": _strings(
+                    "Absolute paths of text files to put under the prompt, 4 MiB together. Files "
+                    "that look like they hold secrets are refused.",
+                    1,
+                    32,
+                ),
+                "web_search": {
+                    "type": "boolean",
+                    "description": "Let the model search the web first and name its sources. Each "
+                    "search costs extra: "
+                    + ", ".join(f"{price} with {m}" for m, price in SEARCH_PRICES.items())
+                    + f" on {SEARCH_PRICES_DATE}. Default false.",
+                },
+                "fallbacks": _strings(
+                    "Model IDs that may answer, in this order, when the asked model is blocked "
+                    "or busy. "
+                    + (
+                        f"Default {', '.join(box.api.settings.chat_fallbacks)}. "
+                        if box.api.settings.chat_fallbacks
+                        else f"Default {' and then '.join(CHAT_FALLBACKS)}, for web searches "
+                        "only the first. "
+                    )
+                    + "Give an empty list when only the asked model will do, as in a comparison.",
+                    0,
+                    8,
+                ),
                 "max_output_tokens": {"type": "integer", "minimum": 1, "maximum": 200000, "description": "Optional."},
                 "temperature": {"type": "number", "minimum": 0, "maximum": 2},
                 "reasoning_effort": _choice(
@@ -146,6 +180,7 @@ def build(box: Toolbox) -> list[Tool]:
                 ),  # fmt: skip
                 "json": {"type": "boolean", "description": "Ask for a JSON object as the answer."},
                 "save_to": SAVE_TO,
+                "estimate_only": ESTIMATE,
             },
             box.chat,
             required=("prompt",),
@@ -166,6 +201,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "format": _choice("Default mp3.", "mp3", "wav", "opus", "flac"),
                 "model": _string(f"Default {TTS_MODEL}."),
                 "save_to": SAVE_TO,
+                "estimate_only": ESTIMATE,
             },
             box.speak,
             required=("text",),
@@ -183,6 +219,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "prompt": _string("Names or terms that occur in it, to spell them right."),
                 "model": _string(f"Default {STT_MODEL}."),
                 "save_to": SAVE_TO,
+                "estimate_only": ESTIMATE,
             },
             box.transcribe,
             required=("audio",),
@@ -233,6 +270,7 @@ def build(box: Toolbox) -> list[Tool]:
                     "description": "Order the very same video once more, billed again. Only when "
                     "the user asks for another take.",
                 },
+                "estimate_only": ESTIMATE,
             },
             box.start_video,
             required=("prompt",),
@@ -278,6 +316,7 @@ def build(box: Toolbox) -> list[Tool]:
                     f"Default {DECIDE_TEXT_MODEL}, or {DECIDE_IMAGE_MODEL} with pictures. "
                     "openai/gpt-6-luna also answers these questions."
                 ),
+                "estimate_only": ESTIMATE,
             },
             box.decide,
             required=("content", "questions"),
@@ -295,6 +334,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "dimensions": {"type": "integer", "minimum": 1, "maximum": 8192, "description": "2048 or 4096."},
                 "model": _string(f"Default {EMBED_MODEL}."),
                 "save_to": SAVE_TO,
+                "estimate_only": ESTIMATE,
             },
             box.embed,
         ),

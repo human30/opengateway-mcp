@@ -20,13 +20,13 @@ MODERN = {
 
 
 class Client:
-    def __init__(self, env, server=SERVER):
+    def __init__(self, env, server=SERVER, program=sys.executable):
         base = {k: v for k, v in os.environ.items() if not k.upper().endswith("_PROXY")}
         for name in list(base):
             if name.startswith(("OPENGATEWAY_", "PLUGIN_")):
                 del base[name]
         self.process = subprocess.Popen(
-            [sys.executable, server],
+            [program, server],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

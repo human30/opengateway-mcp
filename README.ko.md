@@ -39,7 +39,7 @@ Antigravity는 기본으로 도구를 쓸 때마다 물어봐요. 무료 조회�
 
 | 하고 싶은 일 | 도구 | 비용 |
 | --- | --- | --- |
-| 다른 모델에게 묻기 (이미지도 보여줄 수 있음) | `opengateway_chat` | 토큰당. 기본 모델 `deepseek/deepseek-v4.1-flash-eco`는 100만 토큰에 입력 $0.03, 출력 $0.12 (90% 할인 중이고 정가는 $0.30, $1.20) |
+| 다른 모델에게 묻기 (이미지, 텍스트 파일, 웹 검색 가능) | `opengateway_chat` | 토큰당. 기본 모델 `deepseek/deepseek-v4.1-flash-eco`는 100만 토큰에 입력 $0.03, 출력 $0.12 (90% 할인 중이고 정가는 $0.30, $1.20). 웹 검색은 한 번에 기본 모델 $0.007, GPT-6 Luna $0.010이 더 들어요 |
 | 글을 음성으로 | `opengateway_text_to_speech` | 100만 자에 $10 |
 | 녹음을 글로 | `opengateway_transcribe` | 1분에 $0.002 |
 | 이미지 만들기, 고치기 | `opengateway_generate_image`, `opengateway_edit_image` | 기본 모델은 장당 $0.010 |
@@ -48,6 +48,10 @@ Antigravity는 기본으로 도구를 쓸 때마다 물어봐요. 무료 조회�
 | 임베딩, 질문에 맞는 글 순위 | `opengateway_embed` | 토큰당 |
 | 잔액, 모델과 가격, 답변 하나의 실제 비용 | `opengateway_credits`, `opengateway_models`, `opengateway_generation_cost` | 무료 |
 
+**모델이 막히면 다른 모델이 답해요.** `opengateway_chat`은 GPT-6 Luna, 그다음 Claude Haiku 5.5로 넘어가요. 둘 다 100만 토큰에 입력 $0.10, 출력 $0.50이라 기본 모델보다 3~4배 비싸요. 어느 모델이 얼마에 답했는지 답변에 나와요. 웹 검색은 GPT-6 Luna로만 넘어가요. Claude Haiku 페이지에는 검색 가격이 없거든요. 모델이 거절됐을 때만 넘어가고, 요청 자체가 거절되면 넘어가지 않아요. 모델 이름을 잘못 쓰면 비슷한 이름을 알려주고 멈춰요. 넘어가지 않게 하려면 "이 모델로만"이라고 말하거나 `OPENGATEWAY_CHAT_FALLBACKS`를 `none`으로 두세요.
+
+**가격을 먼저 볼 수 있어요.** "가격만 알려줘"라고 하면 돈이 드는 모든 도구가 아무것도 보내지 않고 가격만 알려줘요(`estimate_only`). 채팅은 답의 길이를 미리 알 수 없어서 입력 가격만 어림해요.
+
 **라이브(실시간 음성 대화)는 안 돼요.** OpenGateway의 모델 목록과 API 문서에 실시간 엔드포인트가 없어요. 받아쓰기, 채팅, 음성 만들기를 차례로 이으면 한 번씩 주고받는 대화는 되지만 라이브는 아니에요.
 
 ## 돈과 파일을 지키는 방법
@@ -55,7 +59,8 @@ Antigravity는 기본으로 도구를 쓸 때마다 물어봐요. 무료 조회�
 - **결제 여부가 불확실하면 다시 보내지 않아요.** 시작 전에 거절됐다는 답이 분명할 때만 자동으로 다시 시도해요. 연결이 끊기거나 답이 이상하면 이미 결제됐을 수 있으니 먼저 OpenGateway에서 내역을 확인하세요.
 - **취소하면 다음 결제는 멈춰요.** 이미 보낸 요청의 답은 서버가 살아 있는 동안 끝까지 받아요. 같은 서버에서 한 시간 안에 같은 요청을 하면 아직 전달하지 않은 결과를 돌려줘요. 영상 이외의 도구는 서버를 다시 켜면 이 기록이 사라져요.
 - **영상은 보내기 전에 주문을 기록해요.** 같은 컴퓨터에서 데이터 폴더, API 주소, 키가 같으면 여러 앱에서 동시에 주문해도 같은 영상은 한 번만 보내요. 기본값을 포함한 설정, 설명, 입력 사진의 내용이 같으면 24시간 동안 중복을 막아요. 새로 결제해서 한 편 더 만들 때만 `new_take=true`를 써요.
-- **진짜 미디어 파일만 보내요.** 이름이 아니라 내용을 보고 이미지와 오디오만 올려요. 키 파일이나 `.env`는 이름을 바꿔도 안 나가요.
+- **진짜 미디어 파일만 올려요.** 이미지, 오디오, 영상은 이름이 아니라 내용을 봐요. 키 파일이나 `.env`는 이름을 바꿔도 안 나가요.
+- **텍스트 파일은 비밀이 있는지 확인해요.** `opengateway_chat`의 `files`에는 합쳐서 4 MiB까지 어떤 텍스트든 넣을 수 있어요. 키 파일, `.env`, 인증 정보 파일, `.ssh`나 `.config` 같은 폴더, 개인 키나 내 OpenGateway 키가 들어 있는 글은 거절해요. 평범한 문서 속 비밀번호는 알아보지 못하니 넘기기 전에 확인하세요.
 - **있던 파일은 덮어쓰지 않아요.** 시스템 폴더와 `.ssh` 같은 폴더에도 저장하지 않아요.
 - **키는 OpenGateway에만 보내요.** 로그, 답변, 저장 파일에는 남기지 않고, 영상 파일이 다른 서버에 있으면 그쪽에는 키를 빼고 요청해요.
 
@@ -90,6 +95,7 @@ stdio MCP를 지원하는 앱이면 이렇게 넣어요.
 | `OPENGATEWAY_API_KEY` | 필수. 모델 목록만 키 없이 볼 수 있어요. |
 | `OPENGATEWAY_OUTPUT_DIR` | 결과를 저장할 폴더. 기본은 `~/.opengateway-mcp/outputs`. |
 | `OPENGATEWAY_CHAT_MODEL`, `OPENGATEWAY_IMAGE_MODEL` | 기본 모델. |
+| `OPENGATEWAY_CHAT_FALLBACKS` | 채팅 모델이 막혔을 때 답할 모델. 모델 ID를 쉼표로 구분하거나 `none`. |
 | `OPENGATEWAY_BASE_URL` | 다른 주소를 쓸 때만. |
 
 ## 호스팅 엔드포인트 (내 키 가져오기)
@@ -113,7 +119,8 @@ stdio MCP를 지원하는 앱이면 이렇게 넣어요.
 Bearer 헤더 대신 `X-OpenGateway-Key: <키>`도 돼요. 키는 메모리에만 있고 로그나 파일에
 남지 않으며, `apis.opengateway.ai`에만 보내요. 호스팅 서버에서는 파일 경로가 없어요.
 미디어는 base64 data URL로 넣고 결과(글, 음성, 이미지, 영상, 임베딩)는 인라인으로
-돌아오니 `save_to`는 쓸 수 없어요. IP별 속도 제한이 있어요.
+돌아오니 `save_to`와 `files`는 쓸 수 없어요. 웹 검색과 모델 자동 전환을 포함한
+나머지는 똑같이 돼요. IP별 속도 제한이 있어요.
 
 OAuth만 받는 클라이언트(Gemini 웹 커스텀 앱, ChatGPT·Claude 웹 커넥터)는 같은
 주소에 OAuth로 연결할 수 있어요. `https://og-mcp.vamp.workers.dev/mcp`를 커스텀
@@ -133,7 +140,7 @@ python3 scripts/server.py --http --host 127.0.0.1 --port 8317
 
 ## 코드
 
-`scripts/opengateway_mcp`에 있어요. `mcp_stdio.py`(MCP 프로토콜), `web.py`(HTTP), `files.py`(파일 보호), `once.py`(이중 결제 방지), `jobs.py`(작업 기록)는 OpenGateway를 몰라서 다른 MCP 서버로 그대로 복사할 수 있어요. `api.py`(요청과 가격), `schemas.py`(도구 설명과 입력 형식), `tools.py`(도구 실행), `video_orders.py`(영상 주문과 복구)는 OpenGateway 전용이에요.
+`scripts/opengateway_mcp`에 있어요. `mcp_stdio.py`(MCP 프로토콜), `web.py`(HTTP), `files.py`(파일 보호), `once.py`(이중 결제 방지), `jobs.py`(작업 기록)는 OpenGateway를 몰라서 다른 MCP 서버로 그대로 복사할 수 있어요. `api.py`(요청과 가격), `chat.py`(채팅 요청, 모델 자동 전환, 웹 검색), `schemas.py`(도구 설명과 입력 형식), `tools.py`(도구 실행), `video_orders.py`(영상 주문과 복구)는 OpenGateway 전용이에요.
 
 ```bash
 python3 -m unittest discover -s tests

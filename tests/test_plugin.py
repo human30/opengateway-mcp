@@ -13,7 +13,8 @@ import unittest
 from fake_gateway import KEY, Gateway
 from stdio_client import ROOT, Client
 
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path[:0] = [os.path.join(ROOT, "scripts"), os.path.join(ROOT, "worker")]
+import build_tools
 from opengateway_mcp import __version__, api, tools
 
 # From https://antigravity.google/schemas/v1/plugin.json, which allows no other field.
@@ -38,12 +39,22 @@ class PluginTest(unittest.TestCase):
         self.assertLessEqual(len(manifest["suggestedPrompts"]), 3)
         self.assertTrue(120 <= len(manifest["description"]) <= 160, len(manifest["description"]))
 
-    def test_hosted_worker_has_the_same_version_and_chat_default(self):
-        model = api.Settings({}).chat_model
-        worker = load("worker/src/index.js")
-        self.assertIn(f'const VERSION = "{__version__}";', worker)
-        self.assertIn(f'chat: "{model}",', worker)
-        self.assertIn(f"Default {model}. ", load("worker/src/tools.js"))
+    def test_hosted_worker_has_the_same_version_models_and_prices(self):
+        self.assertIn(f'const VERSION = "{__version__}";', load("worker/src/index.js"))
+        common = load("worker/src/common.js")
+        self.assertIn(f'chat: "{api.CHAT_MODEL}",', common)
+        self.assertIn(f"CHAT_FALLBACKS = {json.dumps(api.CHAT_FALLBACKS)};", common)
+        for model, price in api.SEARCH_PRICES.items():
+            self.assertIn(f'"{model}": "{price}",', common)
+        for model, (rate, words) in api.UNIT_PRICES.items():
+            found = re.search(rf'"{re.escape(model)}": \[(.+), "(.+)"\],', common)
+            self.assertEqual((eval(found[1]), found[2]), (rate, words))
+        self.assertIn(f'UNIT_PRICES_DATE = "{api.UNIT_PRICES_DATE}"', common)
+        self.assertIn(f'SEARCH_PRICES_DATE = "{api.SEARCH_PRICES_DATE}"', common)
+
+    def test_hosted_worker_has_the_same_tools(self):
+        self.assertEqual(load("worker/src/tools.js"), build_tools.render())
+        self.assertNotRegex(build_tools.render(), r"(?i)absolute path|save_to|this computer")
 
     def test_server_entry(self):
         config = json.loads(load("mcp_config.json"))

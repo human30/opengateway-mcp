@@ -290,13 +290,13 @@ class ToolsTest(ServerCase):
         cost = self.client.said("opengateway_generation_cost", arguments)
         self.assertEqual(cost["total_cost"], 0.000123)
         listing = self.client.call("opengateway_models")["content"][0]["text"]
-        self.assertIn("5 models this key may use", listing)
+        self.assertIn("6 models this key may use", listing)
         self.assertIn("$0.1 in, $0.5 out per 1M tokens", listing)
         self.assertIn("$0.08 per second at 768P", listing)
         self.assertIn("$0.010 per image", listing)
         self.assertNotIn("old/retired", listing)
         chat = self.client.call("opengateway_models", {"use_for": "chat"})["content"][0]["text"]
-        self.assertIn("3 models", chat)
+        self.assertIn("4 models", chat)
 
 
 class MoneyTest(ServerCase):
