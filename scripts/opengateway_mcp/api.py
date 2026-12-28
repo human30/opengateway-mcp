@@ -81,7 +81,7 @@ class Settings:
         self.output_dir = os.path.abspath(
             os.path.expanduser(output or os.path.join(self.data_dir, "outputs"))
         )
-        self.chat_model = read("OPENGATEWAY_CHAT_MODEL") or "openai/gpt-6-luna"
+        self.chat_model = read("OPENGATEWAY_CHAT_MODEL") or "deepseek/deepseek-v4.1-flash-eco"
         self.image_model = read("OPENGATEWAY_IMAGE_MODEL") or "sionic-ai/flux-3-image-klein"
 
     def redact(self, value: str) -> str:

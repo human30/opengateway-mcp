@@ -8,7 +8,7 @@
 import TOOLS from "./tools.js";
 
 const BASE = "https://apis.opengateway.ai/v1";
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MODERN = ["2026-07-28"];
 const MAX_BODY = 48 * 1024 * 1024;
@@ -28,7 +28,7 @@ const INSTRUCTIONS =
   "- There is no live voice or realtime model on OpenGateway.";
 
 const DEFAULTS = {
-  chat: "openai/gpt-6-luna",
+  chat: "deepseek/deepseek-v4.1-flash-eco",
   image: "sionic-ai/flux-3-image-klein",
   tts: "sionic-ai/qwen3-tts-1.7b",
   stt: "sionic-ai/qwen3-asr-1.7b",

@@ -35,6 +35,14 @@ MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 5000
 
 MODELS = [
     {
+        "id": "deepseek/deepseek-v4.1-flash-eco",
+        "status": "active",
+        "endpoints": ["chat_completions", "messages", "responses"],
+        "modalities": {"input": ["text", "image"], "output": ["text"]},
+        "context_window": 1000000,
+        "pricing": {"prompt": "0.00000003", "completion": "0.00000012"},
+    },
+    {
         "id": "openai/gpt-6-luna",
         "status": "active",
         "endpoints": ["chat_completions", "responses", "decisions"],

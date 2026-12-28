@@ -35,11 +35,11 @@ By default, Antigravity asks for permission every time a tool is used. If you on
 
 ## What it can do
 
-All costs come out of your OpenGateway balance. Prices are as seen on OpenGateway's model page on 2026-12-26 and may change.
+All costs come out of your OpenGateway balance. Prices are as seen on OpenGateway's model page on 2026-12-26 (on 2026-12-29 for `opengateway_chat`) and may change.
 
 | What you want to do | Tool | Cost |
 | --- | --- | --- |
-| Ask another model (you can also show it images) | `opengateway_chat` | Per token. The default model `openai/gpt-6-luna` costs $0.10 input and $0.50 output per 1 million tokens |
+| Ask another model (you can also show it images) | `opengateway_chat` | Per token. The default model `deepseek/deepseek-v4.1-flash-eco` costs $0.03 input and $0.12 output per 1 million tokens (90% off; the list price is $0.30 and $1.20) |
 | Turn text into speech | `opengateway_text_to_speech` | $10 per 1 million characters |
 | Turn a recording into text | `opengateway_transcribe` | $0.002 per minute |
 | Create and edit images | `opengateway_generate_image`, `opengateway_edit_image` | $0.010 per image with the default model |

@@ -35,11 +35,11 @@ Antigravity는 기본으로 도구를 쓸 때마다 물어봐요. 무료 조회�
 
 ## 할 수 있는 일
 
-모든 비용은 내 OpenGateway 잔액에서 나가요. 가격은 2026-12-26에 OpenGateway의 모델 페이지에서 본 값이라 바뀔 수 있어요.
+모든 비용은 내 OpenGateway 잔액에서 나가요. 가격은 2026-12-26에 (`opengateway_chat`은 2026-12-29에) OpenGateway의 모델 페이지에서 본 값이라 바뀔 수 있어요.
 
 | 하고 싶은 일 | 도구 | 비용 |
 | --- | --- | --- |
-| 다른 모델에게 묻기 (이미지도 보여줄 수 있음) | `opengateway_chat` | 토큰당. 기본 모델 `openai/gpt-6-luna`는 100만 토큰에 입력 $0.10, 출력 $0.50 |
+| 다른 모델에게 묻기 (이미지도 보여줄 수 있음) | `opengateway_chat` | 토큰당. 기본 모델 `deepseek/deepseek-v4.1-flash-eco`는 100만 토큰에 입력 $0.03, 출력 $0.12 (90% 할인 중이고 정가는 $0.30, $1.20) |
 | 글을 음성으로 | `opengateway_text_to_speech` | 100만 자에 $10 |
 | 녹음을 글로 | `opengateway_transcribe` | 1분에 $0.002 |
 | 이미지 만들기, 고치기 | `opengateway_generate_image`, `opengateway_edit_image` | 기본 모델은 장당 $0.010 |

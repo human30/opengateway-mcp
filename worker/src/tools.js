@@ -17,7 +17,7 @@ export default [
     },
     "model": {
      "type": "string",
-     "description": "Model ID as owner/name. Default openai/gpt-6-luna. opengateway_models with use_for=chat lists them with prices."
+     "description": "Model ID as owner/name. Default deepseek/deepseek-v4.1-flash-eco. opengateway_models with use_for=chat lists them with prices."
     },
     "images": {
      "type": "array",
