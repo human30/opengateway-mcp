@@ -38,6 +38,13 @@ class PluginTest(unittest.TestCase):
         self.assertLessEqual(len(manifest["suggestedPrompts"]), 3)
         self.assertTrue(120 <= len(manifest["description"]) <= 160, len(manifest["description"]))
 
+    def test_hosted_worker_has_the_same_version_and_chat_default(self):
+        model = api.Settings({}).chat_model
+        worker = load("worker/src/index.js")
+        self.assertIn(f'const VERSION = "{__version__}";', worker)
+        self.assertIn(f'chat: "{model}",', worker)
+        self.assertIn(f"Default {model}. ", load("worker/src/tools.js"))
+
     def test_server_entry(self):
         config = json.loads(load("mcp_config.json"))
         self.assertEqual(list(config), ["mcpServers"])
