@@ -184,12 +184,45 @@ export async function aboutAnswer(api, facts, args) {
   return details;
 }
 
-export async function chatPrice(api, args, model, prompt, images) {
-  const { line } = await lineUp(api, model, args);
-  const result = estimate(await api.entry(model), { words: prompt + (args.system || "") });
-  if (images.length) result.note = "The pictures are billed as input tokens too and aren't counted here.";
-  const spare = [];
-  for (const id of line.slice(1)) spare.push({ model: id, price: priceText(await api.entry(id)) });
-  if (args.web_search === true) for (const row of [result, ...spare]) row.web_search = searchPrice(row.model);
-  return { ...result, if_blocked: spare };
+// The models to compare, or an empty list when one is asked.
+export function compared(args) {
+  const models = [...new Set(args.models || [])];
+  if (models.length && (args.model || args.fallbacks?.length))
+    throw new ToolError("Give models alone, without model or fallbacks. Nothing was sent.");
+  if (models.length === 1)
+    throw new ToolError("models needs two different models or more. Nothing was sent.");
+  return models;
+}
+
+// All answers under each other. One model's failure doesn't lose what the others said.
+export async function askAll(one, lines) {
+  const found = await Promise.all(lines.map((line) => one(line).catch((e) =>
+    ({ error: e instanceof ToolError ? e.message : `Unexpected ${e.name}: ${e.message}` }))));
+  const whole = found.map(({ words, error }, i) => `## ${lines[i].line[0]}\n\n` +
+    (error ? `(No answer. ${error})` : words || "(The model returned no text.)")).join("\n\n");
+  const costs = found.filter((item) => !item.error).map((item) => item.details);
+  if (!costs.length) throw new ToolError(`No model answered.\n\n${whole}`);
+  const answers = found.map(({ details, error }, i) => error ? { model: lines[i].line[0], error } : details);
+  const total = sum(costs.map((row) => row.cost_usd ?? row.estimated_cost_usd));
+  const exact = costs.every((row) => "cost_usd" in row);
+  return { words: whole, details: { answers, [exact ? "total_cost_usd" : "estimated_total_cost_usd"]: total } };
+}
+
+const sum = (costs) => Math.round(costs.reduce((all, cost) => all + (Number(cost) || 0), 0) * 1e8) / 1e8;
+
+export async function chatPrice(api, args, lines, prompt, images, several) {
+  const rows = [], spare = [];
+  for (const { line } of lines)
+    rows.push(estimate(await api.entry(line[0]),
+      { words: prompt + (args.system || ""), limit: args.max_output_tokens }));
+  for (const id of lines[0].line.slice(1)) spare.push({ model: id, price: priceText(await api.entry(id)) });
+  if (args.web_search === true) for (const row of [...rows, ...spare]) row.web_search = searchPrice(row.model);
+  const note = images.length
+    ? { note: "The pictures are billed as input tokens too and aren't counted here." } : {};
+  if (!several) return { ...rows[0], ...note, if_blocked: spare };
+  const { estimate_only } = rows[0], total = {};
+  for (const name of ["estimated_input_cost_usd", "estimated_cost_at_full_length_usd"])
+    if (rows.some((row) => name in row)) total[`total_${name}`] = sum(rows.map((row) => row[name]));
+  for (const row of rows) delete row.estimate_only;
+  return { estimate_only, models: rows, ...total, ...note };
 }

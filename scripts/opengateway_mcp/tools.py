@@ -44,6 +44,7 @@ from .schemas import (
     build as build,
 )
 from .video_orders import VIDEO_OVER, VideoOrders
+from .talks import KEPT_HOURS, Talks
 from .web import (
     REDIRECTS,
     NoAnswer,
@@ -84,6 +85,7 @@ class Toolbox:
         self.outputs = Outputs(api.settings.output_dir)
         scope = fingerprint(api.settings.base_url, api.settings.key)
         self.jobs = VideoOrders(os.path.join(api.settings.data_dir, "jobs", scope))
+        self.talks = Talks(os.path.join(api.settings.data_dir, "conversations"))
         self.paid = PaidCalls()
         self._embedded: dict[str, tuple[list[list[float]], dict[str, Any]]] = {}
 
@@ -113,39 +115,97 @@ class Toolbox:
     def chat(self, args: dict[str, Any], call: Call) -> Any:
         prompt = self._with_files(_required_text(args, "prompt"), args)
         self._guard_hosted(args, args.get("images") or [])
-        model = args.get("model") or self.api.settings.chat_model
-        images = self._data_urls(args.get("images") or [])
+        several = _several(args)
+        earlier, args = self._carry_on(args)
+        models = several or [args.get("model") or self.api.settings.chat_model]
+        images = self._data_urls(args.get("images") or [], earlier)
+        turns = [*earlier, {"prompt": prompt, "images": images}]
+        search = args.get("web_search") is True
+        lines = [
+            line_up(self.api, model, [] if several else args.get("fallbacks"), search)
+            for model in models
+        ]
         if args.get("estimate_only"):
-            return self._chat_price(args, model, prompt, images)
+            return self._chat_price(args, lines, turns, bool(several))
         self.api.headers()  # Stops here when there is no key.
         plan = self.outputs.plan(args.get("save_to"), stamp("chat")) if "save_to" in args else None
-        search = args.get("web_search") is True
-        line, responses = line_up(self.api, model, args.get("fallbacks"), search)
         key = fingerprint("chat", args, prompt, images)
 
-        def work(stop: threading.Event) -> dict[str, Any]:
-            result = ask(self.api, args, prompt, images, line, responses, stop)
-            answer = self.api.settings.redact(result.pop("text"))
+        def answer(line: list[str], responses: bool, stop: threading.Event) -> dict[str, Any]:
+            result = ask(self.api, args, turns, line, responses, stop)
+            words = self.api.settings.redact(result.pop("text"))
             notes = self._about_answer(result, search)
-            if self.hosted:
-                if len(answer) > 1_000_000:
-                    notes.append(f"{len(answer)} characters; truncated at 1000000 here.")
-                    answer = answer[:1_000_000]
-            elif plan or len(answer) > INLINE_CHARS:
-                target = plan or self.outputs.plan(None, stamp("chat"))
-                ext = target[2] if target[2] in ("md", "txt", "json") else "md"
-                result["saved_to"] = self.outputs.save(target, answer.encode("utf-8"), ext)
-                if len(answer) > INLINE_CHARS:
-                    notes.append(f"{len(answer)} characters; only the start is shown here.")
-                    answer = answer[:HEAD_CHARS]
+            notes += self._keep(result, args, line[0], turns[-1], words)
             if notes:
                 result["note"] = " ".join(notes)
-            return {"text": answer, "details": result}
+            return {"text": words, "head": words[:HEAD_CHARS], "details": result}
 
-        call.stage = self.api.settings.redact(f"waiting for {model}")
+        def work(stop: threading.Event) -> dict[str, Any]:
+            done = _ask_all(answer, lines, stop) if several else answer(*lines[0], stop)
+            words, result, note = done["text"], done["details"], ""
+            if self.hosted:
+                if len(words) > 1_000_000:
+                    note = f"{len(words)} characters; truncated at 1000000 here."
+                    done["text"] = words[:1_000_000]
+            elif plan or len(words) > INLINE_CHARS:
+                target = plan or self.outputs.plan(None, stamp("chat"))
+                fits = ("md", "txt") if several else ("md", "txt", "json")
+                ext = target[2] if target[2] in fits else "md"
+                result["saved_to"] = self.outputs.save(target, words.encode("utf-8"), ext)
+                if len(words) > INLINE_CHARS:
+                    note = f"{len(words)} characters; only the start is shown here."
+                    done["text"] = done["head"]
+            if note:
+                result["note"] = " ".join(filter(None, [result.get("note"), note]))
+            return done
+
+        call.stage = self.api.settings.redact(f"waiting for {', '.join(models)}")
         done, reused = self.paid.run(key, work, call)
         details = _reused(done["details"]) if reused else done["details"]
         return [text(done["text"] or "(The model returned no text.)"), text(details)]
+
+    def _carry_on(self, args: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """The earlier turns, and the arguments with what was set in them."""
+        if not args.get("conversation"):
+            return [], args
+        if self.hosted:
+            raise ToolError(
+                "The hosted server keeps no conversations. Nothing was sent. Put what was said "
+                "before into the prompt."
+            )
+        turns = self.talks.read(args["conversation"])
+        if not turns:
+            raise ToolError(
+                f"This computer has no conversation {args['conversation']!r}. They are kept for "
+                f"{KEPT_HOURS} hours after the last answer. Nothing was sent. Leave conversation "
+                "out and put what was said before into the prompt."
+            )
+        if args.get("system"):
+            raise ToolError("system can't change within a conversation. Nothing was sent.")
+        last = turns[-1]
+        kept = {name: last[name] for name in ("system", "model", "reasoning_effort") if last[name]}
+        return turns, {**kept, **args}
+
+    def _keep(
+        self, result: dict[str, Any], args: dict[str, Any], model: str, turn: Any, words: str
+    ) -> list[str]:
+        """Keep this turn, put its ID into ``result`` and return a note if that failed."""
+        if not self.api.settings.keep_chats or not words:
+            return []
+        redact = self.api.settings.redact
+        kept = {
+            "prompt": redact(turn["prompt"]),
+            "images": turn["images"],
+            "answer": words,
+            "model": model,
+            "system": redact(args.get("system") or ""),
+            "reasoning_effort": args.get("reasoning_effort"),
+        }
+        try:
+            result["conversation"] = self.talks.add(args.get("conversation") or "", kept)
+        except OSError as exc:
+            return [f"This chat can't be carried on, because it was not kept: {exc.strerror}."]
+        return []
 
     def _with_files(self, prompt: str, args: dict[str, Any]) -> str:
         """The prompt with the text files under it, each below a line with its name."""
@@ -166,40 +226,66 @@ class Toolbox:
         return "\n\n".join(parts)
 
     def _chat_price(
-        self, args: dict[str, Any], model: str, prompt: str, images: list[str]
+        self,
+        args: dict[str, Any],
+        lines: list[tuple[list[str], bool]],
+        turns: list[dict[str, Any]],
+        several: bool,
     ) -> dict[str, Any]:
-        search = args.get("web_search") is True
-        line, _ = line_up(self.api, model, args.get("fallbacks"), search)
-        words = prompt + str(args.get("system") or "")
-        result = self._price(model, words=words)
-        if images:
-            result["note"] = "The pictures are billed as input tokens too and aren't counted here."
-        spare: list[dict[str, Any]] = [{"model": m, "price": self.api.price(m)} for m in line[1:]]
-        if search:
-            for row in (result, *spare):
+        words = str(args.get("system") or "")
+        words += "".join(turn["prompt"] + turn.get("answer", "") for turn in turns)
+        rows = [
+            self._price(line[0], words=words, limit=args.get("max_output_tokens") or 0)
+            for line, _ in lines
+        ]
+        spare = [{"model": m, "price": self.api.price(m)} for m in lines[0][0][1:]]
+        if args.get("web_search") is True:
+            for row in (*rows, *spare):
                 row["web_search"] = search_price(row["model"])
-        return dict(result, if_blocked=spare)
+        notes = []
+        if turns[1:]:
+            notes.append("As if nothing came from the model's cache; only the answer shows that.")
+        if any(turn["images"] for turn in turns):
+            notes.append("The pictures are billed as input tokens too and aren't counted here.")
+        note = {"note": " ".join(notes)} if notes else {}
+        if not several:
+            return dict(rows[0], **note, if_blocked=spare)
+        total = {
+            f"total_{name}": round(sum(row.get(name, 0.0) for row in rows), 8)
+            for name in ("estimated_input_cost_usd", "estimated_cost_at_full_length_usd")
+            if any(name in row for row in rows)
+        }
+        for row in rows:
+            del row["estimate_only"]
+        return {"estimate_only": NOTHING_SENT, "models": rows, **total, **note}
 
     def _price(
-        self, model: str, *, units: float = 0, size: str = "", words: str = ""
+        self, model: str, *, units: float = 0, size: str = "", words: str = "", limit: int = 0
     ) -> dict[str, Any]:
-        """The answer to ``estimate_only``. ``words`` are what a model billed by tokens reads."""
+        """The answer to ``estimate_only``. ``words`` are what a model billed by tokens reads and
+        ``limit`` is the most it may write."""
         result = {"estimate_only": NOTHING_SENT, "model": model}
         result.update(self.api.cost(model, units=units, size=size))
         if words and "price" in result:
-            tokens = about_tokens(words)
-            read = self.api.cost(model, usage={"input_tokens": tokens})
+            usage = {"input_tokens": about_tokens(words)}
+            read = self.api.cost(model, usage=usage)
             if "estimated_cost_usd" in read:
-                result["about_input_tokens"] = tokens
+                result["about_input_tokens"] = usage["input_tokens"]
                 result["estimated_input_cost_usd"] = read["estimated_cost_usd"]
+            if limit and "estimated_cost_usd" in read:
+                full = self.api.cost(model, usage=dict(usage, output_tokens=limit))
+                result["estimated_cost_at_full_length_usd"] = full["estimated_cost_usd"]
         return result
 
     def _about_answer(self, result: dict[str, Any], search: bool) -> list[str]:
         """Add the cost to ``result`` and return what the user should hear about it."""
         notes, model = [result.pop("note", "")], str(result["model"])
         if "cost_usd" not in result:
-            usage = {"input_tokens": result.get("tokens_in")}
-            usage["output_tokens"] = result.get("tokens_out")
+            usage = {
+                "input_tokens": result.get("tokens_in"),
+                "input_tokens_details": {"cached_tokens": result.get("tokens_cached")},
+                "output_tokens": result.get("tokens_out"),
+            }
             result.update(self.api.cost(model, usage=usage))
         if result.get("instead_of"):
             asked = result["instead_of"]
@@ -216,9 +302,10 @@ class Toolbox:
             )
         return [note for note in notes if note]
 
-    def _data_urls(self, refs: list[str]) -> list[str]:
+    def _data_urls(self, refs: list[str], earlier: Any = ()) -> list[str]:
         """Images as data URLs, within OpenGateway's limits for one request."""
-        total, urls = 0, []
+        urls: list[str] = []
+        total = sum(len(url) * 3 // 4 for turn in earlier for url in turn["images"])
         for ref in refs:
             raw, _, mime = load_media(ref, ("image/",), MAX_IMAGE)
             total += len(raw)
@@ -873,6 +960,59 @@ class Toolbox:
 
 
 # --- small helpers -----------------------------------------------------------------------
+
+
+def _several(args: dict[str, Any]) -> list[str]:
+    """The models to compare, or an empty list when one is asked."""
+    models = list(dict.fromkeys(args.get("models") or []))
+    if models and (args.get("model") or args.get("fallbacks")):
+        raise ToolError("Give models alone, without model or fallbacks. Nothing was sent.")
+    if len(models) == 1:
+        raise ToolError("models needs two different models or more. Nothing was sent.")
+    return models
+
+
+def _ask_all(answer: Any, lines: Any, stop: threading.Event) -> dict[str, Any]:
+    """All answers under each other. One model's failure doesn't lose what the others said."""
+    found: list[Any] = [None] * len(lines)
+
+    def run(number: int) -> None:
+        try:
+            found[number] = answer(*lines[number], stop)
+        except ToolError as exc:
+            found[number] = exc
+        except Exception as exc:
+            found[number] = ToolError(f"Unexpected {type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=run, args=(n,), daemon=True) for n in range(len(lines))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if all(getattr(item, "cancelled", False) for item in found):
+        raise found[0]
+    whole, heads, rows, costs = [], [], [], []
+    for (line, _), item in zip(lines, found):
+        if isinstance(item, ToolError):
+            rows.append({"model": line[0], "error": str(item)})
+            item = {"text": f"(No answer. {item})", "head": f"(No answer. {item})"}
+        else:
+            rows.append(item["details"])
+            costs.append(item["details"])
+        whole.append(f"## {line[0]}\n\n{item['text'] or '(The model returned no text.)'}")
+        heads.append(f"## {line[0]}\n\n{item['head']}")
+    if not costs:
+        raise ToolError("No model answered.\n\n" + "\n\n".join(whole))
+    exact = all("cost_usd" in row for row in costs)
+    total = sum(float(row.get("cost_usd", row.get("estimated_cost_usd", 0))) for row in costs)
+    return {
+        "text": "\n\n".join(whole),
+        "head": "\n\n".join(heads),
+        "details": {
+            "answers": rows,
+            "total_cost_usd" if exact else "estimated_total_cost_usd": round(total, 8),
+        },
+    }
 
 
 def _reused(result: dict[str, Any]) -> dict[str, Any]:

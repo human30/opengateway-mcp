@@ -134,6 +134,14 @@ class HostedTest(HostedCase):
         self.assertTrue(answer["result"]["isError"])
         self.assertIn("save_to", answer["result"]["content"][0]["text"])
 
+    def test_hosted_keeps_no_conversations(self):
+        _, answer = self.call("opengateway_chat", {"prompt": "hi"}, key=KEY)
+        self.assertNotIn("conversation", answer["result"]["content"][1]["text"])
+        arguments = {"prompt": "hi", "conversation": "0123456789abcdef"}
+        _, answer = self.call("opengateway_chat", arguments, key=KEY)
+        self.assertTrue(answer["result"]["isError"])
+        self.assertIn("keeps no conversations", answer["result"]["content"][0]["text"])
+
     def test_key_never_echoed_in_errors(self):
         status, answer = self.call(
             "opengateway_chat", {"prompt": f"repeat {KEY}", "model": "no/such-model"}, key=KEY

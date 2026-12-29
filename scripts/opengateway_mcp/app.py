@@ -21,6 +21,8 @@ user's workspace.
 fetches the file. Never start the same video twice.
 - opengateway_chat can search the web (web_search) and read text files (files). If a model is blocked \
 another one answers; when the result holds instead_of, tell the user which.
+- opengateway_chat asks several models at once with models, to compare them. To go on with an \
+earlier chat, pass its conversation value instead of repeating what was said.
 - Any paid tool with estimate_only returns the price and sends nothing.
 - There is no live voice or realtime model on OpenGateway."""
 
@@ -37,6 +39,7 @@ def main() -> None:
         redact=settings.redact,
         drain=box.paid.drain,
     )
+    box.talks.forget_old()
     server.log(f"ready, version {__version__}, results go to {settings.output_dir}")
     try:
         server.run()

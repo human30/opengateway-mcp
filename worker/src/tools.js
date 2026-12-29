@@ -3,7 +3,7 @@ export default [
  {
   "name": "opengateway_chat",
   "title": "Ask a model",
-  "description": "Send one prompt, with pictures if needed, to any language model on OpenGateway (GPT, Claude, Gemini, DeepSeek, Qwen and more) and return its answer, tokens and cost. It can search the web. BILLED per token to the user's OpenGateway balance, and per web search. If the model is blocked, another answers at its own price, and the result names it in instead_of. The model sees only what you pass here, not this conversation.",
+  "description": "Send one prompt, with pictures if needed, to any language model on OpenGateway (GPT, Claude, Gemini, DeepSeek, Qwen and more) and return its answer, tokens and cost. It can search the web and ask several models at once (models). This server keeps no conversations: to go on with one, put what was said before into the prompt. BILLED per token to the user's OpenGateway balance, and per web search. If the model is blocked, another answers at its own price, and the result names it in instead_of. The model sees only what you pass here, not this conversation.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -18,6 +18,15 @@ export default [
     "model": {
      "type": "string",
      "description": "Model ID as owner/name. Default deepseek/deepseek-v4.1-flash-eco. opengateway_models with use_for=chat lists them with prices."
+    },
+    "models": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "minItems": 2,
+     "maxItems": 5,
+     "description": "Ask all of these at once instead of one model, and get their answers under each other to compare. Each is billed. Nobody stands in for a blocked one; the others still answer."
     },
     "images": {
      "type": "array",
@@ -39,7 +48,7 @@ export default [
      },
      "minItems": 0,
      "maxItems": 8,
-     "description": "Model IDs that may answer, in this order, when the asked model is blocked or busy. Default openai/gpt-6-luna and then anthropic/claude-haiku-5-5, for web searches only the first. Give an empty list when only the asked model will do, as in a comparison."
+     "description": "Model IDs that may answer, in this order, when the asked model is blocked or busy. Default openai/gpt-6-luna and then anthropic/claude-haiku-5-5, for web searches only the first. Give an empty list when only the asked model will do."
     },
     "max_output_tokens": {
      "type": "integer",
