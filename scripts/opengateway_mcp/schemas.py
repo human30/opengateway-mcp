@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from .api import CHAT_FALLBACKS, SEARCH_PRICES, SEARCH_PRICES_DATE
 from .mcp_stdio import Tool
+from .talks import KEPT_HOURS
 
 if TYPE_CHECKING:
     from .tools import Toolbox
@@ -129,7 +130,8 @@ def build(box: Toolbox) -> list[Tool]:
             "Ask a model",
             "Send one prompt, with pictures if needed, to any language model on OpenGateway (GPT, "
             "Claude, Gemini, DeepSeek, Qwen and more) and return its answer, tokens and cost. It "
-            "can search the web and read text files. BILLED per token to the user's OpenGateway "
+            "can search the web and read text files, ask several models at once (models) and "
+            "carry on an earlier chat (conversation). BILLED per token to the user's OpenGateway "
             "balance, and per web search. If the model is blocked, another answers at its own "
             "price, and the result names it in instead_of. The model sees only what you pass "
             "here, not this conversation.",
@@ -139,6 +141,20 @@ def build(box: Toolbox) -> list[Tool]:
                 "model": _string(
                     f"Model ID as owner/name. Default {box.api.settings.chat_model}. "
                     "opengateway_models with use_for=chat lists them with prices."
+                ),
+                "models": _strings(
+                    "Ask all of these at once instead of one model, and get their answers under "
+                    "each other to compare. Each is billed. Nobody stands in for a blocked one; "
+                    "the others still answer.",
+                    2,
+                    5,
+                ),
+                "conversation": _string(
+                    "Carry on a chat: the conversation value of the answer you go on from. The "
+                    "earlier turns are sent again and billed as input, cheaper when the result's "
+                    "tokens_cached shows that the model's cache still had them. The same model "
+                    f"answers unless you name another. Chats are kept for {KEPT_HOURS} hours on "
+                    "the user's computer."
                 ),
                 "images": _strings("Absolute paths of pictures the model should see.", 1, 16),
                 "files": _strings(
@@ -163,7 +179,7 @@ def build(box: Toolbox) -> list[Tool]:
                         else f"Default {' and then '.join(CHAT_FALLBACKS)}, for web searches "
                         "only the first. "
                     )
-                    + "Give an empty list when only the asked model will do, as in a comparison.",
+                    + "Give an empty list when only the asked model will do.",
                     0,
                     8,
                 ),

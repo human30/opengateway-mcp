@@ -56,6 +56,8 @@ have been billed.
 fetches the result. Never start the same video twice.
 - opengateway_chat can search the web (web_search). If a model is blocked \
 another one answers; when the result holds instead_of, tell the user which.
+- opengateway_chat asks several models at once with models, to compare them. This server keeps \
+no conversations: to go on with one, put what was said before into the prompt.
 - Any paid tool with estimate_only returns the price and sends nothing.
 - There is no live voice or realtime model on OpenGateway."""
 

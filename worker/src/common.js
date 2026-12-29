@@ -79,7 +79,9 @@ export function costOf(entry, { units = 0, size = "", usage = null } = {}) {
   for (const [name, rate] of Object.entries(pricing.video_per_second || {}))
     if (name.toLowerCase() === size.toLowerCase())
       return { estimated_cost_usd: round(number(rate) * units, 4) };
-  const total = number(usage?.prompt_tokens ?? usage?.input_tokens) * number(pricing.prompt) +
+  const cached = number((usage?.prompt_tokens_details || usage?.input_tokens_details)?.cached_tokens);
+  const total = (number(usage?.prompt_tokens ?? usage?.input_tokens) - cached) * number(pricing.prompt) +
+    cached * number(pricing.input_cache_read || pricing.prompt) +
     number(usage?.completion_tokens ?? usage?.output_tokens) * number(pricing.completion);
   return total ? { estimated_cost_usd: round(total, 8) } : { price: priceText(entry) };
 }
@@ -91,8 +93,9 @@ function aboutTokens(words) {
   return Math.floor(plain / 4) + other + 1;
 }
 
-// The answer to estimate_only. `words` are what a model billed by tokens reads.
-export function estimate(entry, { units = 0, size = "", words = "" } = {}) {
+// The answer to estimate_only. `words` are what a model billed by tokens reads and `limit` is the
+// most it may write.
+export function estimate(entry, { units = 0, size = "", words = "", limit = 0 } = {}) {
   const result = { estimate_only: "Only a price. Nothing was sent to a model or billed.", model: entry.id,
     ...costOf(entry, { units, size }) };
   if (words && "price" in result) {
@@ -101,6 +104,8 @@ export function estimate(entry, { units = 0, size = "", words = "" } = {}) {
     if ("estimated_cost_usd" in read) {
       result.about_input_tokens = tokens;
       result.estimated_input_cost_usd = read.estimated_cost_usd;
+      if (limit) result.estimated_cost_at_full_length_usd =
+        costOf(entry, { usage: { input_tokens: tokens, output_tokens: limit } }).estimated_cost_usd;
     }
   }
   return result;

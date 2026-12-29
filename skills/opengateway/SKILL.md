@@ -1,6 +1,6 @@
 ---
 name: opengateway
-description: How to use the OpenGateway tools well. Use when the user asks for speech from text (TTS, 음성 만들기), a transcript (STT, 받아쓰기), an image or video (이미지, 영상), a second opinion from another model, a yes/no or score judgment (디시전), embeddings or text ranking (임베딩), or their OpenGateway balance or prices (잔액, 가격).
+description: How to use the OpenGateway tools well. Use when the user asks for speech from text (TTS, 음성 만들기), a transcript (STT, 받아쓰기), an image or video (이미지, 영상), a second opinion from another model or a comparison of several (비교), a yes/no or score judgment (디시전), embeddings or text ranking (임베딩), or their OpenGateway balance or prices (잔액, 가격).
 ---
 
 # OpenGateway
@@ -13,6 +13,8 @@ The tools of this plugin's MCP server run on the user's own OpenGateway balance,
 | --- | --- | --- |
 | Another model's answer | `opengateway_chat` | per token |
 | The same with a web search or text files | `opengateway_chat` with `web_search: true` or `files` | per token, and per search |
+| Several models' answers, to compare | `opengateway_chat` with `models` | per token, for each model |
+| To go on with an earlier chat | `opengateway_chat` with `conversation` | per token, earlier turns included |
 | Speech from text | `opengateway_text_to_speech` | per character |
 | Text from a recording | `opengateway_transcribe` | per minute |
 | A new picture | `opengateway_generate_image` | per image or token |
@@ -37,8 +39,17 @@ The tools of this plugin's MCP server run on the user's own OpenGateway balance,
 `opengateway_chat` asks DeepSeek V4.1 Eco unless you name a `model`. If the asked model is blocked
 or busy, another one answers: GPT-6 Luna, or else Claude Haiku 5.5. Both cost three to four times
 what Eco does. When the result holds `instead_of`, tell the user which model answered. Pass
-`fallbacks` to choose other stand-ins, or an empty list when only that very model will do, as in a
-comparison.
+`fallbacks` to choose other stand-ins, or an empty list when only that very model will do.
+
+## Several models, and going on
+
+- `models` asks two to five models the same thing at once. Every one is billed, so say so before you
+  ask dear ones. Tell the user where the answers differ instead of repeating them all.
+- Every answer comes with a `conversation` value. When the user wants to go on with that model, pass
+  the value of the latest answer and only the new question. Don't repeat what was said, and leave
+  the model, `reasoning_effort` and `web_search` as they were, or the cheaper cache starts over;
+  `tokens_cached` shows what it saved. In a comparison each answer has its own value.
+- Chats are kept for 24 hours. If one is gone, start anew and put what matters into the prompt.
 
 ## Web search
 

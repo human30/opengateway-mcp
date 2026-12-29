@@ -93,6 +93,7 @@ class Settings:
         spare = [name.strip() for name in read("OPENGATEWAY_CHAT_FALLBACKS").split(",")]
         # Model IDs separated by commas, or "none"; None when the user has set nothing.
         self.chat_fallbacks: Optional[list[str]] = [name for name in spare if name] or None
+        self.keep_chats = not hosted and read("OPENGATEWAY_KEEP_CHATS").lower() != "off"
         self.image_model = read("OPENGATEWAY_IMAGE_MODEL") or "sionic-ai/flux-3-image-klein"
 
     def redact(self, value: str) -> str:
@@ -261,8 +262,10 @@ class Api:
         for name, rate in rates.items() if isinstance(rates, dict) else ():
             if name.lower() == size.lower():
                 return {"estimated_cost_usd": round(_number(rate) * units, 4)}
-        total = _number(usage.get("prompt_tokens", usage.get("input_tokens")))
+        cached = cached_tokens(usage) or 0
+        total = _number(usage.get("prompt_tokens", usage.get("input_tokens"))) - cached
         total *= _number(pricing.get("prompt"))
+        total += cached * _number(pricing.get("input_cache_read") or pricing.get("prompt"))
         made = _number(usage.get("completion_tokens", usage.get("output_tokens")))
         total += made * _number(pricing.get("completion"))
         return {"estimated_cost_usd": round(total, 8)} if total else {"price": self.price(model)}
@@ -421,6 +424,13 @@ def search_price(model: str) -> str:
     if model in SEARCH_PRICES:
         return f"{SEARCH_PRICES[model]} per search on top (its page on {SEARCH_PRICES_DATE})"
     return f"a search costs extra; see https://opengateway.ai/models/{model}"
+
+
+def cached_tokens(usage: dict[str, Any]) -> Optional[int]:
+    """How many of the input tokens came from the model's cache, if the answer says it."""
+    details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+    found = details.get("cached_tokens") if isinstance(details, dict) else None
+    return found if isinstance(found, int) else None
 
 
 def about_tokens(words: str) -> int:

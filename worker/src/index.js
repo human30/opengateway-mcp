@@ -5,7 +5,7 @@
 // only for that request's upstream call to apis.opengateway.ai, never logged
 // or stored. Tool definitions come from tools.js, which build_tools.py writes
 // from the Python server's schemas (scripts/opengateway_mcp/schemas.py).
-import { aboutAnswer, ask, chatPrice, lineUp } from "./chat.js";
+import { aboutAnswer, ask, askAll, chatPrice, compared, lineUp } from "./chat.js";
 import {
   DEFAULTS, HttpFailure, MAYBE_BILLED, ToolError, UNIT_PRICES, closeNames, costOf, estimate, priceText, text,
   unanswered,
@@ -13,7 +13,7 @@ import {
 import TOOLS from "./tools.js";
 
 const BASE = "https://apis.opengateway.ai/v1";
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MODERN = ["2026-07-28"];
 const MAX_BODY = 48 * 1024 * 1024;
@@ -33,6 +33,7 @@ const INSTRUCTIONS =
   "- Media goes in as base64 data URLs and results come back inline; there are no file paths.\n" +
   "- Video takes minutes: opengateway_start_video returns a job_id, opengateway_video_status fetches the result. Never start the same video twice.\n" +
   "- opengateway_chat can search the web (web_search). If a model is blocked another one answers; when the result holds instead_of, tell the user which.\n" +
+  "- opengateway_chat asks several models at once with models, to compare them. This server keeps no conversations: to go on with one, put what was said before into the prompt.\n" +
   "- Any paid tool with estimate_only returns the price and sends nothing.\n" +
   "- There is no live voice or realtime model on OpenGateway.";
 
@@ -278,14 +279,18 @@ function requiredText(args, name) {
 const HANDLERS = {
   async opengateway_chat(api, args) {
     const prompt = requiredText(args, "prompt");
-    const model = args.model || DEFAULTS.chat;
-    const images = dataUrls(args.images);
-    if (args.estimate_only) return [text(await chatPrice(api, args, model, prompt, images))];
-    const line = await lineUp(api, model, args);
+    const several = compared(args), images = dataUrls(args.images), lines = [];
+    for (const model of several.length ? several : [args.model || DEFAULTS.chat])
+      lines.push(await lineUp(api, model, several.length ? { ...args, fallbacks: [] } : args));
+    if (args.estimate_only)
+      return [text(await chatPrice(api, args, lines, prompt, images, several.length > 0))];
     return dedupe(api, "chat", args, async () => {
-      const facts = await ask(api, args, prompt, images, line);
-      const details = await aboutAnswer(api, facts, args);
-      let answer = api.redact(facts.text);
+      const one = async (line) => {
+        const facts = await ask(api, args, prompt, images, line);
+        return { words: api.redact(facts.text), details: await aboutAnswer(api, facts, args) };
+      };
+      const { words, details } = several.length ? await askAll(one, lines) : await one(lines[0]);
+      let answer = words;
       if (answer.length > 1000000) {
         const note = `${answer.length} characters; truncated at 1000000 here.`;
         details.note = [details.note, note].filter(Boolean).join(" ");
@@ -681,6 +686,9 @@ async function handle(message, key, keep) {
             "Everything is billed to that key's balance.");
         const api = new Api(key, keep);
         try {
+          if (tool.name === "opengateway_chat" && params.arguments?.conversation)
+            throw new ToolError("The hosted server keeps no conversations. Nothing was sent. Put what " +
+              "was said before into the prompt.");
           const args = checkArguments(tool.inputSchema, params.arguments || {});
           const content = await HANDLERS[tool.name](api, args);
           for (const item of content)

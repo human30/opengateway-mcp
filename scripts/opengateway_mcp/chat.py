@@ -8,7 +8,7 @@ import threading
 from collections.abc import Iterator
 from typing import Any, Optional
 
-from .api import CHAT_FALLBACKS, CHAT_MODEL, SEARCH_PRICES, Api, HttpFailure
+from .api import CHAT_FALLBACKS, CHAT_MODEL, SEARCH_PRICES, Api, HttpFailure, cached_tokens
 from .mcp_stdio import ToolError
 from .web import NoAnswer, Reply
 
@@ -50,14 +50,14 @@ def line_up(
 def ask(
     api: Api,
     args: dict[str, Any],
-    prompt: str,
-    images: list[str],
+    turns: list[dict[str, Any]],
     line: list[str],
     responses: bool,
     stop: threading.Event,
 ) -> dict[str, Any]:
     """The answer of the first model in ``line`` that isn't blocked.
 
+    ``turns`` hold ``prompt``, ``images`` and, but for the last one, the ``answer``.
     Once a model was tried, OpenGateway itself goes on to the next one. What is sent again here
     was refused before any model started, so nothing is paid twice.
     """
@@ -66,7 +66,7 @@ def ask(
     tools = names = SEARCH_TOOLS if search else [""]
     while True:
         try:
-            path, body = _request(args, prompt, images, line, responses, tools[0])
+            path, body = _request(args, turns, line, responses, tools[0])
             facts = _read(api.post_json(path, body, stop))
             break
         except HttpFailure as exc:
@@ -109,8 +109,7 @@ def _who_answered(said: str, line: list[str]) -> str:
 
 def _request(
     args: dict[str, Any],
-    prompt: str,
-    images: list[str],
+    turns: list[dict[str, Any]],
     line: list[str],
     use_responses: bool,
     search_tool: str,
@@ -122,9 +121,14 @@ def _request(
         body["temperature"] = args["temperature"]
     limit, effort = args.get("max_output_tokens"), args.get("reasoning_effort")
     if use_responses:
-        parts = [{"type": "input_image", "image_url": url} for url in images]
-        parts.append({"type": "input_text", "text": prompt})
-        body["input"] = [{"type": "message", "role": "user", "content": parts}]
+        body["input"] = []
+        for turn in turns:
+            parts = [{"type": "input_image", "image_url": url} for url in turn["images"]]
+            parts.append({"type": "input_text", "text": turn["prompt"]})
+            body["input"].append({"type": "message", "role": "user", "content": parts})
+            if "answer" in turn:
+                parts = [{"type": "output_text", "text": turn["answer"]}]
+                body["input"].append({"type": "message", "role": "assistant", "content": parts})
         if args.get("system"):
             body["instructions"] = args["system"]
         if limit:
@@ -137,13 +141,17 @@ def _request(
             # Without "required" the model may answer from memory and make up addresses.
             body.update(tools=[{"type": search_tool}], tool_choice="required")
         return "/responses", body
-    content: Any = prompt
-    if images:
-        content = [{"type": "image_url", "image_url": {"url": url}} for url in images]
-        content.append({"type": "text", "text": prompt})
-    body["messages"] = [{"role": "user", "content": content}]
+    body["messages"] = []
     if args.get("system"):
-        body["messages"].insert(0, {"role": "system", "content": args["system"]})
+        body["messages"].append({"role": "system", "content": args["system"]})
+    for turn in turns:
+        content: Any = turn["prompt"]
+        if turn["images"]:
+            content = [{"type": "image_url", "image_url": {"url": url}} for url in turn["images"]]
+            content.append({"type": "text", "text": turn["prompt"]})
+        body["messages"].append({"role": "user", "content": content})
+        if "answer" in turn:
+            body["messages"].append({"role": "assistant", "content": turn["answer"]})
     body["stream_options"] = {"include_usage": True}
     if limit:
         body["max_completion_tokens"] = limit
@@ -218,6 +226,8 @@ def _usage(usage: Any, facts: dict[str, Any]) -> None:
     if not isinstance(usage, dict):
         return
     facts["tokens_in"] = usage.get("prompt_tokens", usage.get("input_tokens"))
+    if cached_tokens(usage) is not None:
+        facts["tokens_cached"] = cached_tokens(usage)
     facts["tokens_out"] = usage.get("completion_tokens", usage.get("output_tokens"))
     if usage.get("cost") is not None:
         facts["cost_usd"] = usage["cost"]

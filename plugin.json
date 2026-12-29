@@ -3,7 +3,7 @@
   "name": "opengateway",
   "displayName": "OpenGateway",
   "description": "Chat with many models, speak, transcribe, make images and video, judge and embed text, and check your balance through your own OpenGateway key.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "suggestedPrompts": [
     "OpenGateway 잔액이 얼마나 남았어?",
     "이 문장을 한국어 음성 파일로 만들어줘: 안녕하세요, 반가워요.",
