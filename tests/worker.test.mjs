@@ -71,6 +71,22 @@ const isReused = (result) => result.content.some((item) => item.text?.includes("
 const details = (result) => JSON.parse(result.content[1].text);
 const until = async (ready) => { while (!ready()) await new Promise((r) => setTimeout(r, 1)); };
 
+// A clock that stands still until `tick`. `waits` holds the length of every timer that was set.
+function stopClock(t) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const set = globalThis.setTimeout, waits = [];
+  globalThis.setTimeout = (run, ms, ...rest) => { waits.push(ms); return set(run, ms, ...rest); };
+  // Hashing takes real time in another thread, so this waits for what has to happen first.
+  const reach = async (ready) => {
+    for (const end = performance.now() + 10_000; !ready();) {
+      assert.ok(performance.now() < end, `Never happened: ${ready}`);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  return { tick: (ms) => t.mock.timers.tick(ms), reach, waits };
+}
+const JOINED = 300_000; // How long somebody waits for a request that is already running.
+
 // --- the same request, put in another way ------------------------------------
 
 const question = { id: "q", type: "choice", question: "Which?", options: [{ name: "a", description: "A" }, { name: "b" }] };
@@ -188,9 +204,7 @@ test("without a working cache nothing running is left behind", async () => {
 });
 
 test("a request that never ends holds up the next ones only for a while", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
-  const turn = () => new Promise((resolve) => setImmediate(resolve));
-  const reach = async (ready) => { for (let i = 0; i < 2000 && !ready(); i++) await turn(); assert.ok(ready()); };
+  const { tick, reach, waits } = stopClock(t);
   const args = { text: "stuck" };
   let open;
   gate = new Promise((resolve) => { open = resolve; });
@@ -199,14 +213,14 @@ test("a request that never ends holds up the next ones only for a while", async 
 
   let joined;
   call("text_to_speech", args).then((result) => { joined = result; });
-  for (let i = 0; i < 200; i++) await turn();
-  t.mock.timers.tick(300_000);
+  await reach(() => waits.includes(JOINED));
+  tick(JOINED);
   await reach(() => joined);
   assert.equal(joined.isError, true);
   assert.match(joined.content[0].text, /already running.*may already have been billed/);
   assert.equal(paid.length, 1);
 
-  t.mock.timers.tick(600_000);
+  tick(600_000);
   const renewed = call("text_to_speech", args);
   await reach(() => paid.length === 2);
   open();
@@ -214,9 +228,7 @@ test("a request that never ends holds up the next ones only for a while", async 
 });
 
 test("a long request keeps its reservation while it makes progress", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
-  const turn = () => new Promise((resolve) => setImmediate(resolve));
-  const reach = async (ready) => { for (let i = 0; i < 2000 && !ready(); i++) await turn(); assert.ok(ready()); };
+  const { tick, reach, waits } = stopClock(t);
   const minutes = 60_000, args = { texts: Array.from({ length: 513 }, (_, i) => `text ${i}`) };
   // Five batches of four minutes each, so that all of it takes longer than a reservation.
   for (let i = 0; i < 10; i++)
@@ -227,14 +239,13 @@ test("a long request keeps its reservation while it makes progress", async (t) =
   const first = call("embed", args);
   for (let batch = 1; batch <= 4; batch++) {
     await reach(() => paid.length === batch);
-    await turn();
-    t.mock.timers.tick(4 * minutes);
+    tick(4 * minutes);
   }
   await reach(() => paid.length === 5); // 16 minutes have gone.
   const second = call("embed", args);
-  for (let i = 0; i < 200; i++) await turn();
+  await reach(() => waits.includes(JOINED) || paid.length > 5);
   assert.equal(paid.length, 5);
-  t.mock.timers.tick(4 * minutes);
+  tick(4 * minutes);
   const results = await Promise.all([first, second]);
   assert.deepEqual(results.map(isReused), [false, true]);
   assert.equal(JSON.parse(results[1].content[0].text).count, 513);
