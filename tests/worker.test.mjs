@@ -60,7 +60,7 @@ async function send(message, { key = KEY, ctx } = {}) {
       ...(key ? { Authorization: `Bearer ${key}` } : {}) },
   }), {}, ctx);
   const raw = await reply.text();
-  return { status: reply.status, body: raw ? JSON.parse(raw) : null };
+  return { status: reply.status, headers: reply.headers, body: raw ? JSON.parse(raw) : null };
 }
 async function call(name, args, options) {
   const { body } = await send({ jsonrpc: "2.0", id: 1, method: "tools/call",
@@ -86,6 +86,7 @@ function stopClock(t) {
   return { tick: (ms) => t.mock.timers.tick(ms), reach, waits };
 }
 const JOINED = 300_000; // How long somebody waits for a request that is already running.
+const SILENT = 330_000; // How long a silent reservation survives before being dropped.
 
 // --- the same request, put in another way ------------------------------------
 
@@ -213,14 +214,40 @@ test("a request that never ends holds up the next ones only for a while", async 
 
   let joined;
   call("text_to_speech", args).then((result) => { joined = result; });
-  await reach(() => waits.includes(JOINED));
+  await reach(() => waits.includes(25));
   tick(JOINED);
   await reach(() => joined);
   assert.equal(joined.isError, true);
   assert.match(joined.content[0].text, /already running.*may already have been billed/);
   assert.equal(paid.length, 1);
 
-  tick(600_000);
+  tick(SILENT - JOINED);
+  const renewed = call("text_to_speech", args);
+  await reach(() => paid.length === 2);
+  open();
+  for (const result of await Promise.all([stuck, renewed])) assert.equal(result.isError, false);
+});
+
+test("a joiner drops an abandoned reservation as soon as silence expires", async (t) => {
+  const { tick, reach, waits } = stopClock(t);
+  const args = { text: "abandoned-mid-wait" };
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  const stuck = call("text_to_speech", args);
+  await reach(() => paid.length === 1);
+
+  // Join after 200 s of silence: SILENT (330 s) hits 130 s later, well before JOINED (300 s).
+  tick(200_000);
+  let joined;
+  call("text_to_speech", args).then((result) => { joined = result; });
+  await reach(() => waits.includes(25));
+  tick(SILENT - 200_000);
+  await reach(() => joined);
+  assert.equal(joined.isError, true);
+  assert.match(joined.content[0].text, /already running.*may already have been billed/);
+  assert.equal(paid.length, 1);
+
+  // The zombie was evicted on the spot, so a fresh caller immediately starts anew at the same tick.
   const renewed = call("text_to_speech", args);
   await reach(() => paid.length === 2);
   open();
@@ -243,13 +270,30 @@ test("a long request keeps its reservation while it makes progress", async (t) =
   }
   await reach(() => paid.length === 5); // 16 minutes have gone.
   const second = call("embed", args);
-  await reach(() => waits.includes(JOINED) || paid.length > 5);
+  await reach(() => waits.includes(25) || paid.length > 5);
   assert.equal(paid.length, 5);
   tick(4 * minutes);
-  const results = await Promise.all([first, second]);
-  assert.deepEqual(results.map(isReused), [false, true]);
-  assert.equal(JSON.parse(results[1].content[0].text).count, 513);
+  const firstResult = await first;
+  tick(250);
+  const secondResult = await second;
+  assert.deepEqual([firstResult, secondResult].map(isReused), [false, true]);
+  assert.equal(JSON.parse(secondResult.content[0].text).count, 513);
   assert.equal(paid.length, 5);
+});
+
+test("an unexpected error is reconstructed cleanly for a joining request", async () => {
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  answers.push(() => ({ get ok() { throw new TypeError("boom"); } }));
+  const both = [call("generate_image", { prompt: "err" }), call("generate_image", { prompt: "err" })];
+  await until(() => paid.length === 1);
+  open();
+  const [first, second] = await Promise.all(both);
+  assert.equal(first.isError, true);
+  assert.equal(second.isError, true);
+  assert.equal(first.content[0].text, "Unexpected TypeError: boom");
+  assert.equal(second.content[0].text, "Unexpected TypeError: boom");
+  assert.equal(paid.length, 1);
 });
 
 test("abandoned reservations go without being asked for again", async (t) => {
@@ -258,6 +302,11 @@ test("abandoned reservations go without being asked for again", async (t) => {
   let progress, finish;
   running.run("abandoned", () => never);
   const alive = running.run("alive", (report) => { progress = report; return new Promise((r) => { finish = r; }); });
+  // Entries store only plain JS data (never a Promise or I/O handle).
+  const entry = running.find("alive");
+  assert.deepEqual(Object.keys(entry).sort(), ["content", "error", "seen", "status"]);
+  assert.equal(entry.status, "running");
+  assert.equal(JSON.stringify(entry), '{"seen":0,"status":"running","content":null,"error":null}');
   t.mock.timers.setTime(99);
   progress();
   assert.ok(running.find("abandoned"));
@@ -272,8 +321,69 @@ test("abandoned reservations go without being asked for again", async (t) => {
   const next = running.run("alive", () => never);
   finish("late");
   assert.equal(await alive, "late");
+  assert.equal(entry.status, "done");
+  assert.equal(entry.content, "late");
   assert.ok(running.find("alive"));
   assert.ok(next);
+});
+
+test("Reservations.wait enforces timeout even when Date.now() does not advance", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const set = globalThis.setTimeout, waits = [];
+  globalThis.setTimeout = (run, ms, ...rest) => { waits.push(ms); return set(run, ms, ...rest); };
+  const running = new Reservations(10_000);
+  running.run("frozen", () => new Promise(() => {}));
+  const entry = running.find("frozen");
+  let failed;
+  const waiting = running.wait("frozen", entry, {
+    timeoutMs: 200,
+    pollMs: [25, 50, 100],
+    onTimeout: () => new Error("timed out"),
+  }).catch((err) => { failed = err; });
+  for (const step of [25, 50, 100, 25]) {
+    t.mock.timers.tick(step);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  await waiting;
+  assert.equal(failed?.message, "timed out");
+  assert.deepEqual(waits, [25, 50, 100, 25]);
+  // Still below silentMs, so reservation remains for a live slow step.
+  assert.equal(running.size, 1);
+});
+
+test("Reservations stores plain error fields on failure and wait drops only matching entries", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  const running = new Reservations(100, (err) => ({
+    name: String(err?.name || "Error"),
+    message: String(err?.message || err),
+    tool: err instanceof RangeError,
+  }));
+  let rejectWork;
+  const outcome = running.run("k", () => new Promise((_, reject) => { rejectWork = reject; }));
+  const entry = running.find("k");
+  let caught;
+  const waiting = running.wait("k", entry, {
+    timeoutMs: 500,
+    pollMs: [10],
+    onError: (err) => err,
+  }).catch((err) => { caught = err; });
+  rejectWork(new RangeError("bad range"));
+  await assert.rejects(outcome, /bad range/);
+  t.mock.timers.tick(10);
+  await waiting;
+  assert.equal(running.size, 0);
+  assert.deepEqual(entry.error, { name: "RangeError", message: "bad range", tool: true });
+  assert.deepEqual(caught, { name: "RangeError", message: "bad range", tool: true });
+
+  // drop() refuses to evict a newer replacement entry.
+  running.run("z", () => new Promise(() => {}));
+  const oldEntry = running.find("z");
+  t.mock.timers.tick(100);
+  assert.equal(running.find("z"), undefined);
+  running.run("z", () => new Promise(() => {}));
+  const freshEntry = running.find("z");
+  running.drop("z", oldEntry);
+  assert.equal(running.find("z"), freshEntry);
 });
 
 test("the purchase goes on after its client has gone", async () => {
@@ -333,12 +443,53 @@ test("a total is called that only when no charge is missing", async () => {
   assert.match(unpriced.unknown_costs[0].reason, /price isn't known/);
 });
 
-// --- malformed messages ------------------------------------------------------
+// --- embeddings wire format --------------------------------------------------
+
+test("embeddings send input_type inside extra, never at top level", async () => {
+  await call("embed", { texts: ["alpha", "beta"] });
+  await call("embed", { texts: ["gamma"], input_type: "query", dimensions: 64 });
+  await call("embed", { query: "find", documents: ["doc1", "doc2"] });
+  assert.equal(paid.length, 4);
+  for (const req of paid) {
+    assert.equal(req.path, "/embeddings");
+    assert.equal("input_type" in req.body, false);
+  }
+  assert.deepEqual(paid[0].body.extra, { input_type: "document" });
+  assert.deepEqual(paid[1].body.extra, { input_type: "query" });
+  assert.equal(paid[1].body.dimensions, 64);
+  assert.deepEqual(paid[2].body.extra, { input_type: "query" });
+  assert.deepEqual(paid[3].body.extra, { input_type: "document" });
+});
+
+// --- malformed messages & keyless HTTP statuses ------------------------------
 
 test("malformed messages get a JSON-RPC error", async () => {
   for (const params of [["x"], "x", 7, true, 0, ""])
     for (const method of ["tools/call", "tools/list"])
-      assert.equal((await send({ jsonrpc: "2.0", id: 1, method, params })).body.error.code, -32602);
+      for (const key of [KEY, ""]) {
+        const reply = await send({ jsonrpc: "2.0", id: 1, method, params }, { key });
+        assert.equal(reply.status, 200);
+        assert.equal(reply.body.error.code, -32602);
+        assert.equal(reply.headers.get("www-authenticate"), null);
+      }
+  // Keyless unknown tool is -32602 (HTTP 200); keyless known tool is -32001 (HTTP 401).
+  const unknown = await send({ jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "no_such_tool", arguments: {} } }, { key: "" });
+  assert.equal(unknown.status, 200);
+  assert.equal(unknown.body.error.code, -32602);
+  assert.equal(unknown.headers.get("www-authenticate"), null);
+
+  const missingKey = await send({ jsonrpc: "2.0", id: 3, method: "tools/call",
+    params: { name: "opengateway_credits", arguments: {} } }, { key: "" });
+  assert.equal(missingKey.status, 401);
+  assert.equal(missingKey.body.error.code, -32001);
+  assert.match(missingKey.headers.get("www-authenticate"), /Bearer/);
+
+  // Keyless tools/call notification returns 202 empty body.
+  const note = await send({ jsonrpc: "2.0", method: "tools/call",
+    params: { name: "opengateway_credits", arguments: {} } }, { key: "" });
+  assert.deepEqual([note.status, note.body], [202, null]);
+
   for (const message of ["text", 7, null, {}])
     assert.equal((await send(message)).body.error.code, -32600);
   for (const params of [undefined, null, []])

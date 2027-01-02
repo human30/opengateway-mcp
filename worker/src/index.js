@@ -27,7 +27,7 @@ const PAID_TIMEOUT_MS = 300000;
 const ATTEMPTS = 3;
 const JOIN_TIMEOUT_MS = PAID_TIMEOUT_MS;
 // No step of a paid request takes longer than PAID_TIMEOUT_MS, so one this silent was cut off.
-const SILENT_MS = 3 * PAID_TIMEOUT_MS;
+const SILENT_MS = PAID_TIMEOUT_MS + 30_000;
 const INSTRUCTIONS =
   "OpenGateway tools over hosted MCP: chat with many models, text to speech, transcription, " +
   "images, video, judgments, embeddings, balance and prices. This server holds no key; " +
@@ -255,7 +255,11 @@ class Api {
 const turnedAway = (status, code) => (status === 529 && code === "overloaded") ||
   (status === 429 && code === "concurrency_limit_exceeded") || (status === 503 && code === "budget_unavailable");
 
-const running = new Reservations(SILENT_MS);
+const running = new Reservations(SILENT_MS, (err) => ({
+  name: String(err?.name || "Error"),
+  message: String(err?.message || err),
+  tool: err instanceof ToolError,
+}));
 
 // Duplicate-payment guard: the same key and the same paid request join the one that is running,
 // or get its result for an hour, instead of being billed again. `wanted` is what the request
@@ -266,36 +270,42 @@ async function dedupe(api, tool, wanted, work) {
   const digest = await sha256(api.key + "\n" + tool + "\n" + canonical(wanted));
   // Nothing may be awaited between this look-up and the reservation below.
   const first = running.find(digest);
-  if (first) return reused(await joined(first.outcome));
+  if (first) return reused(await joined(first, digest));
   const cacheKey = new Request(`https://og-mcp.internal/paid/${digest}`);
   const cache = caches.default;
+  let old = false;
   const outcome = running.run(digest, async (progress) => {
     api.progress = progress;
     const hit = await cache.match(cacheKey).catch(() => null);
-    if (hit) return { content: await hit.json(), old: true };
+    if (hit) { old = true; return await hit.json(); }
     const content = await work();
     await cache.put(cacheKey, new Response(JSON.stringify(content), {
       headers: { "Cache-Control": "max-age=3600", "Content-Type": "application/json" },
     })).catch(() => {});
-    return { content };
+    return content;
   });
   api.keep(outcome.catch(() => {}));
-  const { content, old } = await outcome;
+  const content = await outcome;
   return old ? reused(content) : content;
 }
 
 const reused = (content) =>
   [...content, text("This is the answer to the same request made a moment ago; it was not billed again.")];
 
-// The content of a request that somebody else started. If Cloudflare ends that one early, its
-// promise never settles, so nobody waits for it without a limit.
-async function joined(outcome) {
-  let timer;
-  const limit = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new ToolError("The same request is already running and has no " +
-      `answer yet. ${MAYBE_BILLED}`)), JOIN_TIMEOUT_MS);
+// The content of a request that somebody else started. Polls the plain-data reservation entry
+// within this request's own I/O context (never awaiting another request's promise).
+function joined(entry, digest) {
+  return running.wait(digest, entry, {
+    timeoutMs: JOIN_TIMEOUT_MS,
+    onError: (err) => {
+      if (err?.tool) return new ToolError(err.message);
+      const rebuilt = new Error(err?.message || "unknown error");
+      rebuilt.name = err?.name || "Error";
+      return rebuilt;
+    },
+    onTimeout: () => new ToolError("The same request is already running and has no " +
+      `answer yet. ${MAYBE_BILLED}`),
   });
-  try { return (await Promise.race([outcome, limit])).content; } finally { clearTimeout(timer); }
 }
 
 function requiredText(args, name) {
@@ -498,7 +508,7 @@ const HANDLERS = {
       const vectors = async (input, kind) => {
         const out = [];
         for (let i = 0; i < input.length; i += 128) {
-          const body = { model, input: input.slice(i, i + 128), input_type: kind };
+          const body = { model, input: input.slice(i, i + 128), extra: { input_type: kind } };
           if (size) body.dimensions = size;
           const payload = await api.postJson("/embeddings", body);
           const items = [...(payload.data || [])].sort((a, b) => a.index - b.index);
@@ -1074,10 +1084,9 @@ export default {
     if (Array.isArray(message))
       return json(400, rpcError(null, -32600, "Batching is not supported."));
     const key = await resolveKey(request, env, url);
-    const isCall = message && message.method === "tools/call";
     const answer = await handle(message, key, (work) => ctx?.waitUntil?.(work));
     if (answer === null) return new Response(null, { status: 202 });
-    if (isCall && !key)
+    if (answer.error?.code === -32001)
       return json(401, answer, { "WWW-Authenticate":
         `Bearer realm="opengateway-mcp", resource_metadata="${url.origin}/.well-known/oauth-protected-resource/mcp", scope="mcp"` });
     return json(200, answer);

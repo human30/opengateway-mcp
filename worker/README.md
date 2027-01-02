@@ -34,12 +34,12 @@ first while it runs, and for an hour gets its result, instead of being billed ag
 (a video with `new_take` is always a new order). A
 failure is shared only with those who were waiting; asking again after it is a new request.
 
-This is best effort. Running requests are known only within one isolate (a `Map` in memory)
-and results only within one colo (Cache API), so identical requests that arrive at the same
-moment in different isolates can both be billed. Only shared state such as a Durable Object
-could rule that out. Joining needs `handle_cross_request_promise_resolution`, which the
-`compatibility_date` in `wrangler.toml` switches on. A request stays reserved for as long as
-it makes progress, which every step with OpenGateway counts as; no step may take longer than
-5 minutes. Those who joined get an error after 5 minutes without an answer, which says that
-it may have been billed. If Cloudflare ends the first request early, its reservation is
-dropped after 15 minutes of silence and the request can be made again.
+This is best effort. Running requests are known only within one isolate (a `Map` in memory
+holding plain state, never promises or I/O handles) and results only within one colo (Cache
+API), so identical requests that arrive at the same moment in different isolates can both be
+billed. Only shared state such as a Durable Object could rule that out. A joining request polls
+that plain state within its own request context instead of awaiting another request's promise.
+A request stays reserved for as long as it makes progress, which every step with OpenGateway
+counts as; no step may take longer than 5 minutes. Those who joined get an error after 5 minutes
+without an answer, which says that it may have been billed. If Cloudflare ends the first request
+early, its reservation is dropped after 5.5 minutes of silence and the request can be made again.

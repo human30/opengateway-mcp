@@ -44,7 +44,11 @@ what Eco does. When the result holds `instead_of`, tell the user which model ans
 ## Several models, and going on
 
 - `models` asks two to five models the same thing at once. Every one is billed, so say so before you
-  ask dear ones. Tell the user where the answers differ instead of repeating them all.
+  ask dear ones. Tell the user where the answers differ instead of repeating them all. When any
+  charge or price is missing, `cost_complete` is `false` and the result reports
+  `known_subtotal_cost_usd` or `estimated_known_subtotal_cost_usd` with `unknown_costs` (or
+  `unpriced_models` on `estimate_only`) instead of a full total; don't present a subtotal as the
+  full cost.
 - Every answer comes with a `conversation` value. When the user wants to go on with that model, pass
   the value of the latest answer and only the new question. Don't repeat what was said, and leave
   the model, `reasoning_effort` and `web_search` as they were, or the cheaper cache starts over;

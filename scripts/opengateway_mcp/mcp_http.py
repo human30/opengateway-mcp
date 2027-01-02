@@ -345,6 +345,7 @@ def make_handler(app: HostedApp) -> type[BaseHTTPRequestHandler]:
                 if (
                     isinstance(message, dict)
                     and message.get("method") == "tools/call"
+                    and "id" in message
                     and _params_ok(message)  # app.handle answers the others.
                 ):
                     params = message.get("params") or {}

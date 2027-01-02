@@ -922,7 +922,7 @@ class Toolbox:
         vectors: list[list[float]] = []
         for start in range(0, len(texts), EMBED_BATCH):
             batch = texts[start : start + EMBED_BATCH]
-            body: dict[str, Any] = {"model": model, "input": batch, "input_type": kind}
+            body: dict[str, Any] = {"model": model, "input": batch, "extra": {"input_type": kind}}
             if size:
                 body["dimensions"] = size
             key = fingerprint(body)

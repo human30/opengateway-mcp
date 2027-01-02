@@ -117,6 +117,13 @@ class HostedTest(HostedCase):
                         self.assertEqual(answer["error"]["code"], -32602)
         note = {"jsonrpc": "2.0", "method": "tools/call", "params": ["x"]}
         self.assertEqual(self.post(note, key=KEY), (202, None))
+        self.assertEqual(self.post(note, key=None), (202, None))
+        keyless_note = {
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "opengateway_credits", "arguments": {}},
+        }
+        self.assertEqual(self.post(keyless_note, key=None), (202, None))
         for params in (None, []):
             message = {"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": params}
             self.assertEqual(len(self.post(message)[1]["result"]["tools"]), 12)
@@ -128,6 +135,20 @@ class HostedTest(HostedCase):
         status, answer = self.call("opengateway_credits")
         self.assertEqual(status, 401)
         self.assertIn("holds no OpenGateway key", answer["error"]["message"])
+        self.assertEqual(self.gateway.requests, [])
+
+    def test_keyless_tool_call_notification_returns_202_empty(self):
+        body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"name": "opengateway_credits", "arguments": {}},
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(self.url, data=body, method="POST")
+        request.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            self.assertEqual((reply.status, reply.read()), (202, b""))
         self.assertEqual(self.gateway.requests, [])
 
     def test_byok_key_is_the_one_sent(self):
