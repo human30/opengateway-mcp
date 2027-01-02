@@ -12,7 +12,7 @@ import threading
 import time
 import unittest
 
-from fake_gateway import ECO, HAIKU, KEY, LUNA, error, hang_up, png
+from fake_gateway import ECO, HAIKU, KEY, LUNA, MODELS, error, hang_up, png
 from stdio_client import ROOT, Client
 from test_server import ServerCase
 
@@ -155,7 +155,13 @@ class SameOnBothServers:
         self.assertEqual(luna["model"], LUNA)
         self.assertIn("may already have been billed", luna["error"])
         self.assertEqual((sol["model"], sol["estimated_cost_usd"]), (SOL, 0.000044))
-        self.assertEqual(details["estimated_total_cost_usd"], 0.000144)
+        # Luna may have been billed, so this is no total.
+        self.assertTrue(luna["maybe_billed"])
+        self.assertFalse(details["cost_complete"])
+        self.assertEqual([row["model"] for row in details["unknown_costs"]], [LUNA])
+        self.assertIn("real total may be higher", details["note"])
+        self.assertEqual(details["estimated_known_subtotal_cost_usd"], 0.000144)
+        self.assertNotIn("estimated_total_cost_usd", details)
         # Nobody stands in, or two of the answers could come from the same model.
         self.assertEqual(sorted(self.lines()), [[ECO], [LUNA]])
         self.assertEqual(self.lines("/responses"), [[SOL]])
@@ -168,7 +174,50 @@ class SameOnBothServers:
             self.gateway.answer(http, "/chat/completions", body)
 
         self.gateway.next("/chat/completions", rule, rule)
-        self.assertEqual(self.details(models=[ECO, HAIKU])["total_cost_usd"], 0.0002)
+        details = self.details(models=[ECO, HAIKU])
+        self.assertEqual((details["total_cost_usd"], details["cost_complete"]), (0.0002, True))
+        self.assertNotIn("note", details)
+
+    def test_a_refused_model_costs_nothing_so_the_total_is_complete(self):
+        self.gateway.blocked[LUNA] = (402, "")
+        details = self.details(models=[ECO, LUNA])
+        self.assertFalse(details["answers"][1]["maybe_billed"])
+        self.assertEqual((details["total_cost_usd"], details["cost_complete"]), (0.0001, True))
+
+    def test_an_unknown_price_is_not_counted_as_nothing(self):
+        models = [dict(m, pricing={}) if m["id"] == LUNA else m for m in MODELS]
+        self.gateway.next("/models", lambda http, _: http.send(200, {"data": models}))
+
+        def without_cost(http, body):
+            usage = {"prompt_tokens": 3, "completion_tokens": 5}
+            choice = {"delta": {"content": "hi"}, "finish_reason": "stop"}
+            http.stream([{"model": json.loads(body)["model"], "choices": [choice], "usage": usage}])
+
+        self.gateway.next("/chat/completions", *[without_cost] * 4)
+        details = self.details(models=[ECO, LUNA])
+        self.assertEqual(details["estimated_known_subtotal_cost_usd"], 0.00000069)
+        unknown = [{"model": LUNA, "reason": "the price isn't known here"}]
+        self.assertEqual((details["cost_complete"], details["unknown_costs"]), (False, unknown))
+
+        arguments = {"prompt": "hi", "models": [ECO, LUNA], "estimate_only": True}
+        shown = self.client.said(CHAT, arguments)
+        self.assertEqual(shown["unpriced_models"], [LUNA])
+        self.assertIn(f"No sum includes {LUNA}", shown["note"])
+        self.assertIn("known_subtotal_estimated_input_cost_usd", shown)
+        self.assertNotIn("total_estimated_input_cost_usd", shown)
+
+    def test_only_unknown_prices_make_no_sum(self):
+        event = {"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}
+        self.gateway.next("/chat/completions", *[lambda http, _: http.stream([event])] * 2)
+        details = self.details(models=[ECO, LUNA])
+        self.assertEqual(len(details["unknown_costs"]), 2)
+        self.assertFalse([name for name in details if name.endswith("total_cost_usd")])
+
+    def test_the_total_says_that_searches_are_missing(self):
+        details = self.details(models=[ECO, LUNA], web_search=True)
+        self.assertFalse(details["cost_complete"])
+        self.assertIn("web search", details["unknown_costs"][0]["reason"])
+        self.assertIn("estimated_known_subtotal_cost_usd", details)
 
     def test_no_model_answers(self):
         self.gateway.blocked = {ECO: (402, ""), LUNA: (402, "")}
@@ -281,6 +330,18 @@ class SameOnBothServers:
         self.assertEqual(said["estimated_cost_usd"], 0.02)
 
     # -- judgments, which both servers have to put into OpenGateway's own form --
+
+    def test_a_score_has_two_to_ten_levels(self):
+        wrong = ((["a"], "at least 2"), (["a"] * 11, "at most 10"), (None, "two to ten"))
+        for levels, words in wrong:
+            question = {"id": "q", "type": "score", "question": "How?"}
+            if levels:
+                question["levels"] = levels
+            arguments = {"content": "x", "questions": [question]}
+            self.assertIn(words, self.client.refused("opengateway_decide", arguments))
+        self.assertEqual(self.paid(), [])
+        question["levels"] = [str(number) for number in range(10)]
+        self.client.said("opengateway_decide", arguments)
 
     def test_questions_are_sent_the_way_openGateway_wants_them(self):
         questions = [

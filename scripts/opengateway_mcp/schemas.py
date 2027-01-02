@@ -119,6 +119,8 @@ def build(box: Toolbox) -> list[Tool]:
             "levels": {
                 "type": "array",
                 "items": {"type": "string"},
+                "minItems": 2,
+                "maxItems": 10,
                 "description": "score: two to ten levels in words, from low to high.",
             },
         },

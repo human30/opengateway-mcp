@@ -392,6 +392,21 @@ class MoneyTest(ServerCase):
         sizes = [len(json.loads(r[3])["input"]) for r in self.gateway.posts("/embeddings")]
         self.assertEqual(sizes, [128, 72, 72])
 
+    def test_a_paid_query_survives_a_failure_of_the_documents(self):
+        documents = [f"text {i}" for i in range(200)]
+        arguments = {"query": "which?", "documents": documents}
+        real = lambda h, b: self.gateway.answer(h, "/embeddings", b)
+        self.gateway.next("/embeddings", real, error(500, ""), real, error(500, ""))
+        self.client.refused("opengateway_embed", arguments)  # The query and no documents.
+        self.client.refused("opengateway_embed", arguments)  # 128 of the documents.
+        said = self.client.said("opengateway_embed", arguments)
+        self.assertEqual((said["count"], said["usage"]), (200, {"prompt_tokens": 201}))
+        sizes = [len(json.loads(r[3])["input"]) for r in self.gateway.posts("/embeddings")]
+        self.assertEqual(sizes, [1, 128, 128, 72, 72])
+        self.client.said("opengateway_embed", arguments)  # A new wish, and nothing is left.
+        sizes = [len(json.loads(r[3])["input"]) for r in self.gateway.posts("/embeddings")]
+        self.assertEqual(sizes[5:], [1, 128, 72])
+
     def test_failed_download_does_not_lose_the_video(self):
         self.client.said("opengateway_start_video", {"prompt": "x"})
         self.gateway.video_polls_left = 0

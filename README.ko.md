@@ -146,10 +146,11 @@ python3 scripts/server.py --http --host 127.0.0.1 --port 8317
 
 ## 코드
 
-`scripts/opengateway_mcp`에 있어요. `mcp_stdio.py`(MCP 프로토콜), `web.py`(HTTP), `files.py`(파일 보호), `once.py`(이중 결제 방지), `jobs.py`(작업 기록)는 OpenGateway를 몰라서 다른 MCP 서버로 그대로 복사할 수 있어요. `api.py`(요청과 가격), `chat.py`(채팅 요청, 모델 자동 전환, 웹 검색), `talks.py`(이어 갈 대화), `schemas.py`(도구 설명과 입력 형식), `tools.py`(도구 실행), `video_orders.py`(영상 주문과 복구)는 OpenGateway 전용이에요.
+`scripts/opengateway_mcp`에 있어요. `mcp_stdio.py`(MCP 프로토콜), `web.py`(HTTP), `files.py`(파일 보호), `once.py`(이중 결제 방지), `jobs.py`(작업 기록)는 OpenGateway를 몰라서 다른 MCP 서버로 그대로 복사할 수 있어요. `api.py`(요청과 가격), `chat.py`(채팅 요청, 모델 자동 전환, 웹 검색), `talks.py`(이어 갈 대화), `schemas.py`(도구 설명과 입력 형식), `tools.py`(도구 실행), `hosted.py`(호스팅 서버에서 달라지는 도구 설명), `video_orders.py`(영상 주문과 복구)는 OpenGateway 전용이에요.
 
 ```bash
 python3 -m unittest discover -s tests
+node --test tests/worker.test.mjs tests/worker-oauth.test.mjs
 ```
 
 테스트는 가짜 서버만 써서 돈이 들지 않아요. MCP는 2024-11-05부터 2025-11-25까지의 연결 방식과 2026-07-28의 새 방식을 모두 지원해요.

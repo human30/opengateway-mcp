@@ -15,7 +15,7 @@ from stdio_client import ROOT, Client
 
 sys.path[:0] = [os.path.join(ROOT, "scripts"), os.path.join(ROOT, "worker")]
 import build_tools
-from opengateway_mcp import __version__, api, tools
+from opengateway_mcp import __version__, api, hosted, schemas, tools
 
 # From https://antigravity.google/schemas/v1/plugin.json, which allows no other field.
 FIELDS = {
@@ -55,6 +55,19 @@ class PluginTest(unittest.TestCase):
     def test_hosted_worker_has_the_same_tools(self):
         self.assertEqual(load("worker/src/tools.js"), build_tools.render())
         self.assertNotRegex(build_tools.render(), r"(?i)absolute path|save_to|this computer")
+        listing = json.loads(load("worker/src/tools.js").split("export default ", 1)[1][:-2])
+        (status,) = (
+            tool["inputSchema"] for tool in listing if tool["name"] == "opengateway_video_status"
+        )
+        self.assertEqual(status["required"], ["job_id"])
+        self.assertEqual(status["properties"]["wait_seconds"]["maximum"], 120)
+
+    def test_every_text_that_hosted_servers_change_is_still_there(self):
+        box = tools.Toolbox(api.Api(api.Settings({})))
+        words = json.dumps([tool.describe() for tool in schemas.build(box)], ensure_ascii=False)
+        for server, changes in hosted.WORDS.items():
+            for local, _ in changes:
+                self.assertIn(local, words, server)
 
     def test_server_entry(self):
         config = json.loads(load("mcp_config.json"))

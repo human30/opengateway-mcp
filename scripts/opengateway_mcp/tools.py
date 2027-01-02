@@ -31,7 +31,7 @@ from .api import (
 from .chat import INLINE_CHARS, ask, line_up
 from .files import Outputs, data_url, extension, load_media, load_text, sniff, stamp
 from .mcp_stdio import Call, ToolError, text
-from .once import PaidCalls, fingerprint
+from .once import PaidCalls, PaidParts, fingerprint
 from .schemas import (
     DECIDE_IMAGE_MODEL,
     DECIDE_TEXT_MODEL,
@@ -87,7 +87,7 @@ class Toolbox:
         self.jobs = VideoOrders(os.path.join(api.settings.data_dir, "jobs", scope))
         self.talks = Talks(os.path.join(api.settings.data_dir, "conversations"))
         self.paid = PaidCalls()
-        self._embedded: dict[str, tuple[list[list[float]], dict[str, Any]]] = {}
+        self._embedded = PaidParts()
 
     @property
     def hosted(self) -> bool:
@@ -141,7 +141,9 @@ class Toolbox:
             return {"text": words, "head": words[:HEAD_CHARS], "details": result}
 
         def work(stop: threading.Event) -> dict[str, Any]:
-            done = _ask_all(answer, lines, stop) if several else answer(*lines[0], stop)
+            done = (
+                _ask_all(answer, lines, stop, search) if several else answer(*lines[0], stop)
+            )
             words, result, note = done["text"], done["details"], ""
             if self.hosted:
                 if len(words) > 1_000_000:
@@ -247,14 +249,22 @@ class Toolbox:
             notes.append("As if nothing came from the model's cache; only the answer shows that.")
         if any(turn["images"] for turn in turns):
             notes.append("The pictures are billed as input tokens too and aren't counted here.")
+        total: dict[str, Any] = {}
+        if several:
+            unpriced = [row["model"] for row in rows if "estimated_input_cost_usd" not in row]
+            # A sum that leaves a model out must not pass for the price of all.
+            kind = "known_subtotal" if unpriced else "total"
+            for name in ("estimated_input_cost_usd", "estimated_cost_at_full_length_usd"):
+                if any(name in row for row in rows):
+                    total[f"{kind}_{name}"] = round(sum(row.get(name, 0.0) for row in rows), 8)
+            if unpriced:
+                total["unpriced_models"] = unpriced
+                notes.append(f"No sum includes {', '.join(unpriced)}: the price isn't known here.")
+            if total and args.get("web_search") is True:
+                notes.append("Web searches cost extra and aren't in the sums.")
         note = {"note": " ".join(notes)} if notes else {}
         if not several:
             return dict(rows[0], **note, if_blocked=spare)
-        total = {
-            f"total_{name}": round(sum(row.get(name, 0.0) for row in rows), 8)
-            for name in ("estimated_input_cost_usd", "estimated_cost_at_full_length_usd")
-            if any(name in row for row in rows)
-        }
         for row in rows:
             del row["estimate_only"]
         return {"estimate_only": NOTHING_SENT, "models": rows, **total, **note}
@@ -856,13 +866,15 @@ class Toolbox:
             usage: dict[str, float] = {}
             if texts:
                 kind = args.get("input_type") or "document"
-                vectors = self._vectors(texts, kind, model, size, usage, stop)
+                vectors = self._vectors(key, texts, kind, model, size, usage, stop)
                 rows = [{"index": i, "embedding": v} for i, v in enumerate(vectors)]
                 full = {"model": model, "input_type": kind, "data": rows, "usage": usage}
                 result: dict[str, Any] = {"count": len(vectors)}
             else:
-                asked = self._vectors([query], "query", model, size, usage, stop)[0]
-                vectors = self._vectors(documents, "document", model, size, usage, stop)
+                asked = self._vectors(key, [query], "query", model, size, usage, stop)[0]
+                vectors = self._vectors(
+                    key, documents, "document", model, size, usage, stop
+                )
                 ranking = sorted(
                     (
                         {"index": i, "score": round(_cosine(asked, v), 6), "text": d[:160]}
@@ -882,25 +894,26 @@ class Toolbox:
             elif texts or "save_to" in args:
                 raw = self.api.settings.redact(json.dumps(full, ensure_ascii=False)).encode("utf-8")
                 result["saved_to"] = self.outputs.save(plan, raw, "json")
+            self._embedded.done(key)
             return result
 
         call.stage = "embedding"
         return self._finish(key, work, call)
 
     def _vectors(
-        self, texts: list[str], kind: str, model: str, size: Any,
+        self, user: str, texts: list[str], kind: str, model: str, size: Any,
         usage: dict[str, float], stop: threading.Event,
     ) -> list[list[float]]:
         vectors: list[list[float]] = []
-        used: list[str] = []
         for start in range(0, len(texts), EMBED_BATCH):
             batch = texts[start : start + EMBED_BATCH]
             body: dict[str, Any] = {"model": model, "input": batch, "input_type": kind}
             if size:
                 body["dimensions"] = size
             key = fingerprint(body)
-            # Batches that were paid for survive a later batch's failure.
-            if key not in self._embedded:
+            # Batches that were paid for survive until all of the request ``user`` has succeeded.
+            bought = self._embedded.get(key, user)
+            if bought is None:
                 payload = paid_json(self.api.post_json("/embeddings", body, stop))
                 try:
                     items = sorted(payload["data"], key=lambda item: int(item.get("index", 0)))
@@ -909,15 +922,13 @@ class Toolbox:
                     raise Unanswered("the vectors had an unexpected form") from None
                 if len(found) != len(batch):
                     raise Unanswered(f"{len(found)} vectors came for {len(batch)} texts")
-                self._embedded[key] = (found, payload.get("usage") or {})
-            found, spent = self._embedded[key]
-            used.append(key)
+                bought = (found, payload.get("usage") or {})
+                self._embedded.put(key, user, bought)
+            found, spent = bought
             vectors += found
             for name, value in spent.items():
                 if isinstance(value, (int, float)):
                     usage[name] = usage.get(name, 0) + value
-        for key in used:
-            self._embedded.pop(key, None)
         return vectors
 
     # -- free look-ups -----------------------------------------------------------------
@@ -972,7 +983,7 @@ def _several(args: dict[str, Any]) -> list[str]:
     return models
 
 
-def _ask_all(answer: Any, lines: Any, stop: threading.Event) -> dict[str, Any]:
+def _ask_all(answer: Any, lines: Any, stop: threading.Event, search: bool) -> dict[str, Any]:
     """All answers under each other. One model's failure doesn't lose what the others said."""
     found: list[Any] = [None] * len(lines)
 
@@ -994,7 +1005,9 @@ def _ask_all(answer: Any, lines: Any, stop: threading.Event) -> dict[str, Any]:
     whole, heads, rows, costs = [], [], [], []
     for (line, _), item in zip(lines, found):
         if isinstance(item, ToolError):
-            rows.append({"model": line[0], "error": str(item)})
+            rows.append(
+                {"model": line[0], "error": str(item), "maybe_billed": _maybe_billed(item)}
+            )
             item = {"text": f"(No answer. {item})", "head": f"(No answer. {item})"}
         else:
             rows.append(item["details"])
@@ -1003,16 +1016,46 @@ def _ask_all(answer: Any, lines: Any, stop: threading.Event) -> dict[str, Any]:
         heads.append(f"## {line[0]}\n\n{item['head']}")
     if not costs:
         raise ToolError("No model answered.\n\n" + "\n\n".join(whole))
-    exact = all("cost_usd" in row for row in costs)
-    total = sum(float(row.get("cost_usd", row.get("estimated_cost_usd", 0))) for row in costs)
     return {
         "text": "\n\n".join(whole),
         "head": "\n\n".join(heads),
-        "details": {
-            "answers": rows,
-            "total_cost_usd" if exact else "estimated_total_cost_usd": round(total, 8),
-        },
+        "details": {"answers": rows, **_total(rows, search)},
     }
+
+
+def _maybe_billed(exc: ToolError) -> bool:
+    """False only when it is certain that the failed request cost nothing."""
+    return not isinstance(exc, NotBilled) and getattr(exc, "maybe_billed", True)
+
+
+def _total(rows: list[dict[str, Any]], search: bool) -> dict[str, Any]:
+    """What ``rows`` cost together, called a total only when no charge is missing from it."""
+    unknown, known, exact = [], [], True
+    for row in rows:
+        reason = ""
+        if "error" in row:
+            reason = "the request failed and may have been billed" if row["maybe_billed"] else ""
+        elif "cost_usd" in row:
+            known.append(float(row["cost_usd"]))
+        elif "estimated_cost_usd" in row:
+            known.append(float(row["estimated_cost_usd"]))
+            exact = False
+            reason = "the estimate leaves out the web search" if search else ""
+        else:
+            reason = "the price isn't known here"
+        if reason:
+            unknown.append({"model": row["model"], "reason": reason})
+    result: dict[str, Any] = {"cost_complete": not unknown}
+    if known:
+        name = ("" if exact else "estimated_") + ("known_subtotal" if unknown else "total")
+        result[f"{name}_cost_usd"] = round(sum(known), 8)
+    if unknown:
+        result["unknown_costs"] = unknown
+        result["note"] = (
+            "Not all costs are known, so the real total may be higher; see unknown_costs. "
+            "opengateway_credits shows the balance."
+        )
+    return result
 
 
 def _reused(result: dict[str, Any]) -> dict[str, Any]:
@@ -1083,8 +1126,8 @@ def _questions(asked: list[dict[str, Any]]) -> dict[str, Any]:
             question["type"] = "choice"
             question["criteria"] = {o["name"]: o.get("description") for o in options}
         else:
-            if len(item.get("levels") or []) < 2:
-                raise ToolError(f"Question {name} is a score, so it needs two or more levels.")
+            if not 2 <= len(item.get("levels") or []) <= 10:
+                raise ToolError(f"Question {name} is a score, so it needs two to ten levels.")
             question["type"] = "score"
             question["criteria"] = item["levels"]
         questions[name] = question

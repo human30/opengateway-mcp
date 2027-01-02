@@ -25,7 +25,8 @@ from urllib.parse import urlparse
 
 from . import __version__
 from .api import Api, Settings
-from .mcp_stdio import Server
+from .hosted import HTTP, hosted_tools
+from .mcp_stdio import INVALID_PARAMS, Server
 from .tools import Toolbox, build
 
 MAX_BODY = 64 * 1024 * 1024  # data-URL media: 32 MiB of images is ~43 MiB of base64
@@ -165,6 +166,8 @@ class HostedApp:
             return _rpc_error(None, -32600, "Not a JSON-RPC request")
         if "id" not in message:
             return None  # notifications need no answer in stateless JSON mode
+        if not _params_ok(message):
+            return _rpc_error(message["id"], INVALID_PARAMS, "params must be an object")
         if message["method"] == "tools/call" and not key:
             return _rpc_error(
                 message["id"],
@@ -173,13 +176,19 @@ class HostedApp:
                 "'Authorization: Bearer <key>' (or 'X-OpenGateway-Key: <key>'). "
                 "Everything is billed to that key's balance.",
             )
-        box = self.toolbox(key) if message["method"] == "tools/call" else self.discovery_box()
+        if message["method"] == "tools/call":
+            # With the local arguments too: their handlers say why they don't work here.
+            box = self.toolbox(key)
+            tools = build(box)
+        else:
+            box = self.discovery_box()
+            tools = hosted_tools(build(box), HTTP)
         server = Server(
             "opengateway",
             "OpenGateway",
             __version__,
             HOSTED_INSTRUCTIONS,
-            build(box),
+            tools,
             redact=box.api.settings.redact,
             drain=box.paid.drain,
         )
@@ -196,6 +205,12 @@ class HostedApp:
         if not done.wait(600):
             return _rpc_error(message["id"], -32000, "The tool call timed out on the server.")
         return answers[0] if answers else None
+
+
+def _params_ok(message: dict[str, Any]) -> bool:
+    """MCP takes only objects. An empty array is what some clients make of an empty object."""
+    params = message.get("params")
+    return params is None or params == [] or isinstance(params, dict)
 
 
 def _rpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
@@ -327,7 +342,11 @@ def make_handler(app: HostedApp) -> type[BaseHTTPRequestHandler]:
                     self._json(status, _rpc_error(None, -32600, "Batching is not supported."))
                     return
                 key = extract_key(self.headers)
-                if isinstance(message, dict) and message.get("method") == "tools/call":
+                if (
+                    isinstance(message, dict)
+                    and message.get("method") == "tools/call"
+                    and _params_ok(message)  # app.handle answers the others.
+                ):
                     params = message.get("params") or {}
                     name = str(params.get("name") or "-")
                     tool = name if name in KNOWN_TOOLS else "unknown"

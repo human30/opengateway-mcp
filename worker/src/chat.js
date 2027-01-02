@@ -9,12 +9,18 @@ import {
 const SEARCH_TOOLS = ["web_search", "web_search_preview"];
 const BLOCKED = ["model_access_denied", "unsupported_endpoint", "concurrency_limit_exceeded", "overloaded"];
 
+// Those who may stand in for `model` as far as the caller says, whether or not the key can use them.
+export function standIns(model, args) {
+  // Nobody chose the default ones, so none of them may search at a price that isn't known here.
+  const wanted = args.fallbacks ??
+    CHAT_FALLBACKS.filter((m) => args.web_search !== true || m in SEARCH_PRICES);
+  return wanted.includes("none") ? [] : [...new Set(wanted)].filter((m) => m !== model);
+}
+
 // The asked model with those that may stand in for it, and whether they need /responses.
 export async function lineUp(api, model, args) {
   const search = args.web_search === true, chosen = args.fallbacks;
-  // Nobody chose the default ones, so none of them may search at a price that isn't known here.
-  const wanted = chosen ?? CHAT_FALLBACKS.filter((m) => !search || m in SEARCH_PRICES);
-  const spare = wanted.includes("none") ? [] : [...new Set(wanted)].filter((m) => m !== model);
+  const spare = standIns(model, args);
   let catalog;
   try { catalog = await api.models(); } catch { return { line: [model, ...spare], responses: search }; }
   const serves = new Map(catalog.filter((m) => String(m.status).toLowerCase() !== "retired")
@@ -195,17 +201,43 @@ export function compared(args) {
 }
 
 // All answers under each other. One model's failure doesn't lose what the others said.
-export async function askAll(one, lines) {
-  const found = await Promise.all(lines.map((line) => one(line).catch((e) =>
-    ({ error: e instanceof ToolError ? e.message : `Unexpected ${e.name}: ${e.message}` }))));
+export async function askAll(one, lines, search) {
+  const found = await Promise.all(lines.map((line) => one(line).catch((e) => ({
+    error: e instanceof ToolError ? e.message : `Unexpected ${e.name}: ${e.message}`,
+    maybe_billed: e.maybeBilled ?? true, // False only when it is certain that it cost nothing.
+  }))));
   const whole = found.map(({ words, error }, i) => `## ${lines[i].line[0]}\n\n` +
     (error ? `(No answer. ${error})` : words || "(The model returned no text.)")).join("\n\n");
-  const costs = found.filter((item) => !item.error).map((item) => item.details);
-  if (!costs.length) throw new ToolError(`No model answered.\n\n${whole}`);
-  const answers = found.map(({ details, error }, i) => error ? { model: lines[i].line[0], error } : details);
-  const total = sum(costs.map((row) => row.cost_usd ?? row.estimated_cost_usd));
-  const exact = costs.every((row) => "cost_usd" in row);
-  return { words: whole, details: { answers, [exact ? "total_cost_usd" : "estimated_total_cost_usd"]: total } };
+  if (found.every((item) => item.error)) throw new ToolError(`No model answered.\n\n${whole}`);
+  const answers = found.map(({ details, error, maybe_billed }, i) =>
+    error ? { model: lines[i].line[0], error, maybe_billed } : details);
+  return { words: whole, details: { answers, ...totalOf(answers, search) } };
+}
+
+// What `rows` cost together, called a total only when no charge is missing from it.
+function totalOf(rows, search) {
+  const unknown = [], known = [];
+  let exact = true;
+  for (const row of rows) {
+    let reason = "";
+    if (row.error) reason = row.maybe_billed ? "the request failed and may have been billed" : "";
+    else if ("cost_usd" in row) known.push(row.cost_usd);
+    else if ("estimated_cost_usd" in row) {
+      known.push(row.estimated_cost_usd);
+      exact = false;
+      reason = search ? "the estimate leaves out the web search" : "";
+    } else reason = "the price isn't known here";
+    if (reason) unknown.push({ model: row.model, reason });
+  }
+  const result = { cost_complete: !unknown.length };
+  if (known.length)
+    result[`${exact ? "" : "estimated_"}${unknown.length ? "known_subtotal" : "total"}_cost_usd`] = sum(known);
+  if (unknown.length) {
+    result.unknown_costs = unknown;
+    result.note = "Not all costs are known, so the real total may be higher; see unknown_costs. " +
+      "opengateway_credits shows the balance.";
+  }
+  return result;
 }
 
 const sum = (costs) => Math.round(costs.reduce((all, cost) => all + (Number(cost) || 0), 0) * 1e8) / 1e8;
@@ -217,12 +249,22 @@ export async function chatPrice(api, args, lines, prompt, images, several) {
       { words: prompt + (args.system || ""), limit: args.max_output_tokens }));
   for (const id of lines[0].line.slice(1)) spare.push({ model: id, price: priceText(await api.entry(id)) });
   if (args.web_search === true) for (const row of [...rows, ...spare]) row.web_search = searchPrice(row.model);
-  const note = images.length
-    ? { note: "The pictures are billed as input tokens too and aren't counted here." } : {};
-  if (!several) return { ...rows[0], ...note, if_blocked: spare };
+  const notes = images.length
+    ? ["The pictures are billed as input tokens too and aren't counted here."] : [];
+  const noted = () => notes.length ? { note: notes.join(" ") } : {};
+  if (!several) return { ...rows[0], ...noted(), if_blocked: spare };
   const { estimate_only } = rows[0], total = {};
+  const unpriced = rows.filter((row) => !("estimated_input_cost_usd" in row)).map((row) => row.model);
+  // A sum that leaves a model out must not pass for the price of all.
   for (const name of ["estimated_input_cost_usd", "estimated_cost_at_full_length_usd"])
-    if (rows.some((row) => name in row)) total[`total_${name}`] = sum(rows.map((row) => row[name]));
+    if (rows.some((row) => name in row))
+      total[`${unpriced.length ? "known_subtotal" : "total"}_${name}`] = sum(rows.map((row) => row[name]));
+  if (unpriced.length) {
+    total.unpriced_models = unpriced;
+    notes.push(`No sum includes ${unpriced.join(", ")}: the price isn't known here.`);
+  }
+  if (Object.keys(total).length && args.web_search === true)
+    notes.push("Web searches cost extra and aren't in the sums.");
   for (const row of rows) delete row.estimate_only;
-  return { estimate_only, models: rows, ...total, ...note };
+  return { estimate_only, models: rows, ...total, ...noted() };
 }
