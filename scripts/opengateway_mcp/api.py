@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -247,7 +248,9 @@ class Api:
     ) -> dict[str, Any]:
         """The cost as OpenGateway reports it, else worked out, else the price in words.
 
-        ``units`` are characters, pictures or seconds, whichever the model is billed by.
+        ``units`` are characters, pictures or seconds, whichever the model is billed by. When
+        only some of the tokens have a known price, their cost is a subtotal and ``unpriced``
+        names the others.
         """
         usage = usage if isinstance(usage, dict) else {}
         if usage.get("cost") is not None:
@@ -256,19 +259,33 @@ class Api:
             if units:
                 return {"estimated_cost_usd": round(UNIT_PRICES[model][0] * units, 8)}
             return {"price": self.price(model)}
-        pricing = self.find_model(model).get("pricing")
+        entry = self.find_model(model)
+        pricing = entry.get("pricing")
         pricing = pricing if isinstance(pricing, dict) else {}
         rates = pricing.get("video_per_second")
         for name, rate in rates.items() if isinstance(rates, dict) else ():
             if name.lower() == size.lower():
                 return {"estimated_cost_usd": round(_number(rate) * units, 4)}
         cached = cached_tokens(usage) or 0
-        total = _number(usage.get("prompt_tokens", usage.get("input_tokens"))) - cached
-        total *= _number(pricing.get("prompt"))
-        total += cached * _number(pricing.get("input_cache_read") or pricing.get("prompt"))
+        fresh = _number(usage.get("prompt_tokens", usage.get("input_tokens"))) - cached
         made = _number(usage.get("completion_tokens", usage.get("output_tokens")))
-        total += made * _number(pricing.get("completion"))
-        return {"estimated_cost_usd": round(total, 8)} if total else {"price": self.price(model)}
+        prompt, reread = _rate(pricing.get("prompt")), _rate(pricing.get("input_cache_read"))
+        billed = [
+            (name, count, rate)
+            for name, count, rate in (
+                ("input tokens", fresh, prompt),
+                ("input tokens", cached, prompt if reread is None else reread),
+                ("output tokens", made, _rate(pricing.get("completion"))),
+            )
+            if count
+        ]
+        unpriced = list(dict.fromkeys(name for name, _, rate in billed if rate is None))
+        total = sum(count * (rate or 0.0) for _, count, rate in billed)
+        if unpriced and total:
+            return {"estimated_known_subtotal_cost_usd": round(total, 8), "unpriced": unpriced}
+        if not unpriced and (total or (billed and _chats(entry))):
+            return {"estimated_cost_usd": round(total, 8)}
+        return {"price": self.price(model)}
 
 
 MAYBE_BILLED = (
@@ -399,6 +416,20 @@ def _number(value: Any) -> float:
         return 0.0
 
 
+def _rate(value: Any) -> Optional[float]:
+    """A price per token, or None when it isn't known. That is not the same as 0, which is free."""
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        return None
+    return rate if math.isfinite(rate) else None
+
+
+def _chats(model: dict[str, Any]) -> bool:
+    """Whether 0 in the catalog means free. Others, billed by unit, have their price elsewhere."""
+    return bool({"chat_completions", "responses"} & set(model.get("endpoints") or []))
+
+
 def price_text(model: dict[str, Any]) -> str:
     """One line on what a catalog model costs."""
     model_id = str(model.get("id") or "")
@@ -409,10 +440,14 @@ def price_text(model: dict[str, Any]) -> str:
         return ", ".join(
             f"{_dollars(_number(price))} per second at {size}" for size, price in seconds.items()
         )
-    prompt, completion = _number(pricing.get("prompt")), _number(pricing.get("completion"))
-    if prompt or completion:
-        text = f"{_dollars(prompt * 1e6)} in"
-        text += f", {_dollars(completion * 1e6)} out" if completion else ""
+    prompt, completion = _rate(pricing.get("prompt")), _rate(pricing.get("completion"))
+    known = prompt is not None or completion is not None
+    if prompt or completion or (known and _chats(model)):
+        made, read = (
+            "unknown" if rate is None else _dollars(rate * 1e6) for rate in (completion, prompt)
+        )
+        text = f"{read} in"
+        text += f", {made} out" if completion or _chats(model) else ""
         discount = pricing.get("discount_percent")
         return f"{text} per 1M tokens" + (f" ({discount}% off included)" if discount else "")
     if model_id in UNIT_PRICES:

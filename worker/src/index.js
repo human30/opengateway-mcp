@@ -5,11 +5,12 @@
 // only for that request's upstream call to apis.opengateway.ai, never logged
 // or stored. Tool definitions come from tools.js, which build_tools.py writes
 // from the Python server's schemas (scripts/opengateway_mcp/schemas.py).
-import { aboutAnswer, ask, askAll, chatPrice, compared, lineUp } from "./chat.js";
+import { aboutAnswer, ask, askAll, chatPrice, compared, lineUp, standIns } from "./chat.js";
 import {
   DEFAULTS, HttpFailure, MAYBE_BILLED, ToolError, UNIT_PRICES, closeNames, costOf, estimate, priceText, text,
   unanswered,
 } from "./common.js";
+import { Reservations, canonical } from "./once.js";
 import TOOLS from "./tools.js";
 
 const BASE = "https://apis.opengateway.ai/v1";
@@ -24,6 +25,9 @@ const MAX_VIDEO_INLINE = 32 * 1024 * 1024;
 const RATE_PER_MINUTE = 60;
 const PAID_TIMEOUT_MS = 300000;
 const ATTEMPTS = 3;
+const JOIN_TIMEOUT_MS = PAID_TIMEOUT_MS;
+// No step of a paid request takes longer than PAID_TIMEOUT_MS, so one this silent was cut off.
+const SILENT_MS = PAID_TIMEOUT_MS + 30_000;
 const INSTRUCTIONS =
   "OpenGateway tools over hosted MCP: chat with many models, text to speech, transcription, " +
   "images, video, judgments, embeddings, balance and prices. This server holds no key; " +
@@ -148,9 +152,11 @@ function b64encode(raw) {
 // --- upstream ----------------------------------------------------------------
 class Api {
   // `keep` lets a paid request end and be remembered after its client has gone.
-  constructor(key, keep = () => {}) { this.key = key; this.keep = keep; }
+  // `progress` is called at every step, so that a long request keeps its reservation.
+  constructor(key, keep = () => {}) { this.key = key; this.keep = keep; this.progress = () => {}; }
   redact(s) { return this.key ? String(s).split(this.key).join("[API key]") : String(s); }
   fetch(path, init, timeoutMs) {
+    this.progress();
     return fetch(BASE + path, {
       ...init,
       headers: { Accept: "*/*", Authorization: `Bearer ${this.key}`, ...(init.headers || {}) },
@@ -199,6 +205,7 @@ class Api {
       let reply;
       try { reply = await this.fetch(path, init, PAID_TIMEOUT_MS); }
       catch (e) { throw unanswered(e.name); }
+      this.progress();
       if (reply.ok) return reply;
       const failure = await this.failure(reply);
       if (attempt === ATTEMPTS || !turnedAway(failure.status, failure.code)) {
@@ -248,25 +255,57 @@ class Api {
 const turnedAway = (status, code) => (status === 529 && code === "overloaded") ||
   (status === 429 && code === "concurrency_limit_exceeded") || (status === 503 && code === "budget_unavailable");
 
-// Duplicate-payment guard: same key + same paid request within an hour
-// returns the first result instead of billing again (per colo, best effort).
-async function dedupe(api, tool, args, work) {
-  const digest = await sha256(api.key + "\n" + tool + "\n" + JSON.stringify(args));
+const running = new Reservations(SILENT_MS, (err) => ({
+  name: String(err?.name || "Error"),
+  message: String(err?.message || err),
+  tool: err instanceof ToolError,
+}));
+
+// Duplicate-payment guard: the same key and the same paid request join the one that is running,
+// or get its result for an hour, instead of being billed again. `wanted` is what the request
+// comes to with all defaults filled in, so that it doesn't matter how the caller put it.
+// Best effort: isolates don't see each other's running requests and the cache is per colo, so
+// two requests at the same moment in different isolates are both billed.
+async function dedupe(api, tool, wanted, work) {
+  const digest = await sha256(api.key + "\n" + tool + "\n" + canonical(wanted));
+  // Nothing may be awaited between this look-up and the reservation below.
+  const first = running.find(digest);
+  if (first) return reused(await joined(first, digest));
   const cacheKey = new Request(`https://og-mcp.internal/paid/${digest}`);
   const cache = caches.default;
-  const hit = await cache.match(cacheKey).catch(() => null);
-  if (hit) {
-    const saved = await hit.json();
-    return [...saved, text("This is the answer to the same request made a moment ago; it was not billed again.")];
-  }
-  const running = work().then(async (result) => {
-    await cache.put(cacheKey, new Response(JSON.stringify(result), {
+  let old = false;
+  const outcome = running.run(digest, async (progress) => {
+    api.progress = progress;
+    const hit = await cache.match(cacheKey).catch(() => null);
+    if (hit) { old = true; return await hit.json(); }
+    const content = await work();
+    await cache.put(cacheKey, new Response(JSON.stringify(content), {
       headers: { "Cache-Control": "max-age=3600", "Content-Type": "application/json" },
     })).catch(() => {});
-    return result;
+    return content;
   });
-  api.keep(running.catch(() => {}));
-  return running;
+  api.keep(outcome.catch(() => {}));
+  const content = await outcome;
+  return old ? reused(content) : content;
+}
+
+const reused = (content) =>
+  [...content, text("This is the answer to the same request made a moment ago; it was not billed again.")];
+
+// The content of a request that somebody else started. Polls the plain-data reservation entry
+// within this request's own I/O context (never awaiting another request's promise).
+function joined(entry, digest) {
+  return running.wait(digest, entry, {
+    timeoutMs: JOIN_TIMEOUT_MS,
+    onError: (err) => {
+      if (err?.tool) return new ToolError(err.message);
+      const rebuilt = new Error(err?.message || "unknown error");
+      rebuilt.name = err?.name || "Error";
+      return rebuilt;
+    },
+    onTimeout: () => new ToolError("The same request is already running and has no " +
+      `answer yet. ${MAYBE_BILLED}`),
+  });
 }
 
 function requiredText(args, name) {
@@ -284,12 +323,21 @@ const HANDLERS = {
       lines.push(await lineUp(api, model, several.length ? { ...args, fallbacks: [] } : args));
     if (args.estimate_only)
       return [text(await chatPrice(api, args, lines, prompt, images, several.length > 0))];
-    return dedupe(api, "chat", args, async () => {
+    // Who was asked for and not who is left in `lines`, which changes with the catalog.
+    const wanted = {
+      models: several.length ? several : [lines[0].line[0]], prompt, images,
+      fallbacks: several.length ? [] : standIns(lines[0].line[0], args),
+      system: args.system || undefined, web_search: args.web_search === true, json: args.json === true,
+      temperature: args.temperature, max_output_tokens: args.max_output_tokens,
+      reasoning_effort: args.reasoning_effort,
+    };
+    return dedupe(api, "chat", wanted, async () => {
       const one = async (line) => {
         const facts = await ask(api, args, prompt, images, line);
         return { words: api.redact(facts.text), details: await aboutAnswer(api, facts, args) };
       };
-      const { words, details } = several.length ? await askAll(one, lines) : await one(lines[0]);
+      const { words, details } = several.length
+        ? await askAll(one, lines, args.web_search === true) : await one(lines[0]);
       let answer = words;
       if (answer.length > 1000000) {
         const note = `${answer.length} characters; truncated at 1000000 here.`;
@@ -304,17 +352,17 @@ const HANDLERS = {
     const words = requiredText(args, "text");
     const units = [...words].length;
     if (args.estimate_only) return [text(estimate(await api.entry(args.model || DEFAULTS.tts), { units }))];
-    return dedupe(api, "speech", args, async () => {
-      const body = {
-        model: args.model || DEFAULTS.tts,
-        voice: args.voice || (/[\uac00-\ud7a3]/.test(words) ? "sohee"
-          : /[\u3040-\u30ff]/.test(words) ? "ono_anna"
-          : /[\u4e00-\u9fff]/.test(words) ? "vivian" : "ryan"),
-        language: args.language || "Auto",
-        input: words,
-        response_format: args.format || "mp3",
-      };
-      if (args.speed != null && args.speed !== 1) body.speed = args.speed;
+    const body = {
+      model: args.model || DEFAULTS.tts,
+      voice: args.voice || (/[\uac00-\ud7a3]/.test(words) ? "sohee"
+        : /[\u3040-\u30ff]/.test(words) ? "ono_anna"
+        : /[\u4e00-\u9fff]/.test(words) ? "vivian" : "ryan"),
+      language: args.language || "Auto",
+      input: words,
+      response_format: args.format || "mp3",
+    };
+    if (args.speed != null && args.speed !== 1) body.speed = args.speed;
+    return dedupe(api, "speech", body, async () => {
       const reply = await api.post("/audio/speech", body);
       let raw;
       try { raw = new Uint8Array(await reply.arrayBuffer()); } catch (e) { throw unanswered(e.name); }
@@ -331,11 +379,11 @@ const HANDLERS = {
   async opengateway_transcribe(api, args) {
     const { raw, mime, name } = loadMedia(args.audio, ["audio/", "video/"], MAX_AUDIO);
     if (args.estimate_only) return [text(estimate(await api.entry(args.model || DEFAULTS.stt)))];
-    return dedupe(api, "transcribe", { ...args, audio: await sha256(raw) }, async () => {
+    const fields = { model: args.model || DEFAULTS.stt };
+    for (const name of ["language", "prompt"]) if (args[name]) fields[name] = args[name];
+    return dedupe(api, "transcribe", { ...fields, audio: await sha256(raw) }, async () => {
       const form = new FormData();
-      form.set("model", args.model || DEFAULTS.stt);
-      if (args.language) form.set("language", args.language);
-      if (args.prompt) form.set("prompt", args.prompt);
+      for (const [name, value] of Object.entries(fields)) form.set(name, value);
       form.set("file", new Blob([raw], { type: mime }), name);
       const payload = await api.postJson("/audio/transcriptions", form);
       if (typeof payload.text !== "string") throw unanswered("it had no transcript");
@@ -379,7 +427,9 @@ const HANDLERS = {
         next: "Rendering takes minutes. Call opengateway_video_status with this job_id; never start the same video again.",
       })];
     };
-    return args.new_take ? work() : dedupe(api, "video", args, work);
+    if (args.new_take) return work();
+    const wanted = { model, prompt, seconds, size, image: image ? await sha256(image.raw) : undefined };
+    return dedupe(api, "video", wanted, work);
   },
 
   async opengateway_video_status(api, args) {
@@ -431,10 +481,11 @@ const HANDLERS = {
     const model = args.model || (images.length || frames.length ? DEFAULTS.decideImage : DEFAULTS.decideText);
     if (args.estimate_only)
       return [text(estimate(await api.entry(model), { words: content + JSON.stringify(questions) }))];
-    return dedupe(api, "decide", args, async () => {
-      const body = { model, state, questions };
-      if (images.length) body.images = images;
-      if (frames.length) body.videos = [{ frames, fps: args.fps || 1.0 }];
+    const body = { model, state, questions };
+    if (images.length) body.images = images;
+    if (frames.length) body.videos = [{ frames, fps: args.fps || 1.0 }];
+    // As text, because the order of the questions and options may matter to the model.
+    return dedupe(api, "decide", { ...body, questions: JSON.stringify(questions) }, async () => {
       const payload = await api.postJson("/decisions", body);
       if (!Object.keys(questions).every((name) => payload.answers && name in payload.answers))
         throw unanswered("it had no answers");
@@ -451,12 +502,14 @@ const HANDLERS = {
     const model = args.model || DEFAULTS.embed;
     if (args.estimate_only)
       return [text(estimate(await api.entry(model), { words: (texts || [query, ...documents]).join("\n") }))];
-    return dedupe(api, "embed", args, async () => {
+    const kind = args.input_type || "document", size = args.dimensions;
+    const wanted = texts ? { model, size, texts, kind } : { model, size, query, documents };
+    return dedupe(api, "embed", wanted, async () => {
       const vectors = async (input, kind) => {
         const out = [];
         for (let i = 0; i < input.length; i += 128) {
-          const body = { model, input: input.slice(i, i + 128), input_type: kind };
-          if (args.dimensions) body.dimensions = args.dimensions;
+          const body = { model, input: input.slice(i, i + 128), extra: { input_type: kind } };
+          if (size) body.dimensions = size;
           const payload = await api.postJson("/embeddings", body);
           const items = [...(payload.data || [])].sort((a, b) => a.index - b.index);
           if (items.length !== body.input.length)
@@ -466,7 +519,7 @@ const HANDLERS = {
         return out;
       };
       if (texts) {
-        const found = await vectors(texts, args.input_type || "document");
+        const found = await vectors(texts, kind);
         return [text({ count: found.length, model, dimensions: found[0]?.length,
           data: found.map((embedding, index) => ({ index, embedding })) })];
       }
@@ -544,8 +597,8 @@ function typedQuestions(asked) {
     } else {
       question.type = "score";
       question.criteria = item.levels || [];
-      if (question.criteria.length < 2)
-        throw new ToolError(`Question ${name} is a score, so it needs two or more levels.`);
+      if (question.criteria.length < 2 || question.criteria.length > 10)
+        throw new ToolError(`Question ${name} is a score, so it needs two to ten levels.`);
     }
     questions[name] = question;
   }
@@ -564,7 +617,7 @@ async function imageTool(api, args, sources) {
   if (args.estimate_only)
     return [text(estimate(await api.entry(fields.model), { units: args.n || 1, words: prompt }))];
   const src = await Promise.all(sources.map((s) => sha256(s.raw)));
-  return dedupe(api, "image", { ...args, images: undefined, src }, async () => {
+  return dedupe(api, "image", { ...fields, n: args.n || 1, src }, async () => {
     let payload;
     if (sources.length) {
       const form = new FormData();
@@ -577,6 +630,7 @@ async function imageTool(api, args, sources) {
     const items = (payload.data || []).filter((i) => i && (i.b64_json || i.url));
     const content = [], problems = [];
     for (const item of items) {
+      api.progress();
       try {
         let raw;
         if (item.b64_json) {
@@ -640,11 +694,14 @@ function checkArguments(schema, value, where = "arguments") {
 
 async function handle(message, key, keep) {
   if (!message || typeof message !== "object" || typeof message.method !== "string") {
-    if (message && ("result" in message || "error" in message)) return null;
+    if (message && typeof message === "object" && ("result" in message || "error" in message)) return null;
     return rpcError(null, -32600, "Not a JSON-RPC request");
   }
   if (!("id" in message)) return null;
-  const params = message.params && typeof message.params === "object" ? message.params : {};
+  const params = message.params ?? {};
+  // MCP takes only objects. An empty array is what some clients make of an empty object.
+  if (typeof params !== "object" || (Array.isArray(params) && params.length))
+    return rpcError(message.id, -32602, "params must be an object");
   const meta = params._meta || {};
   const version = meta["io.modelcontextprotocol/protocolVersion"];
   const modern = version != null && !LEGACY.includes(version) || message.method === "server/discover";
@@ -1027,10 +1084,9 @@ export default {
     if (Array.isArray(message))
       return json(400, rpcError(null, -32600, "Batching is not supported."));
     const key = await resolveKey(request, env, url);
-    const isCall = message && message.method === "tools/call";
     const answer = await handle(message, key, (work) => ctx?.waitUntil?.(work));
     if (answer === null) return new Response(null, { status: 202 });
-    if (isCall && !key)
+    if (answer.error?.code === -32001)
       return json(401, answer, { "WWW-Authenticate":
         `Bearer realm="opengateway-mcp", resource_metadata="${url.origin}/.well-known/oauth-protected-resource/mcp", scope="mcp"` });
     return json(200, answer);

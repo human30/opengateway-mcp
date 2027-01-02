@@ -16,6 +16,7 @@ from typing import Any, Callable
 from .mcp_stdio import Call, ToolError
 
 _KEEP_UNCLAIMED_S = 3600.0
+_MAX_PARTS = 64
 
 
 def fingerprint(*parts: Any) -> str:
@@ -25,6 +26,54 @@ def fingerprint(*parts: Any) -> str:
         raw = part if isinstance(part, bytes) else json.dumps(part, sort_keys=True).encode()
         digest.update(str(len(raw)).encode() + b":" + raw)
     return digest.hexdigest()
+
+
+class PaidParts:
+    """Paid parts of a larger request, kept until every request that used one has succeeded.
+
+    So a request that failed halfway doesn't buy its first half again. ``user`` names a request
+    and stays the same when it is repeated. A part is dropped an hour after it was bought, and
+    the oldest ones go first when there are too many.
+    """
+
+    def __init__(self, keep_s: float = _KEEP_UNCLAIMED_S, most: int = _MAX_PARTS) -> None:
+        self._keep_s, self._most = keep_s, most
+        self._parts: dict[str, tuple[float, Any, set[str]]] = {}  # The oldest is the first.
+        self._lock = threading.Lock()
+
+    def get(self, key: str, user: str) -> Any:
+        """The part, or None."""
+        with self._lock:
+            self._expire()
+            if key not in self._parts:
+                return None
+            _, value, users = self._parts[key]
+            users.add(user)
+            return value
+
+    def put(self, key: str, user: str, value: Any) -> None:
+        with self._lock:
+            self._expire()
+            _, _, users = self._parts.pop(key, (0.0, None, set()))
+            self._parts[key] = (time.monotonic(), value, users | {user})
+            while len(self._parts) > self._most:
+                del self._parts[next(iter(self._parts))]
+
+    def done(self, user: str) -> None:
+        """``user`` has succeeded and needs its parts no longer."""
+        with self._lock:
+            self._expire()
+            for key, (_, _, users) in list(self._parts.items()):
+                if user in users:
+                    users.remove(user)
+                    if not users:
+                        del self._parts[key]
+
+    def _expire(self) -> None:
+        now = time.monotonic()
+        for key, (bought, _, _) in list(self._parts.items()):
+            if now - bought > self._keep_s:
+                del self._parts[key]
 
 
 class _Entry:

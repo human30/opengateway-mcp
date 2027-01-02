@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import shutil
+import sys
 import tempfile
+import threading
 import time
 import unittest
 
 from fake_gateway import KEY, MP3, MP4, WAV, Gateway, error, hang_up, png, slow
-from stdio_client import MODERN, Client
+from stdio_client import MODERN, ROOT, Client
+
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from opengateway_mcp import mcp_stdio
 
 FREE = {
     "opengateway_credits",
@@ -85,10 +91,157 @@ class ProtocolTest(ServerCase):
         self.client.process.stdin.write(b"not json\n[]\n\n{}\n\xff\xfe\n")
         self.client.write([{"jsonrpc": "2.0", "id": "a", "method": "ping"}, 7])
         batch = self.client.find(lambda m: isinstance(m, list))
-        self.assertEqual(batch, [{"jsonrpc": "2.0", "id": "a", "result": {}}])
+        self.assertEqual(
+            batch,
+            [
+                {"jsonrpc": "2.0", "id": "a", "result": {}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Not a JSON-RPC request"},
+                },
+            ],
+        )
         self.assertEqual(self.client.request("nope")["error"]["code"], -32601)
         unknown = self.client.request("tools/call", {"name": "nope"})
         self.assertEqual(unknown["error"]["code"], -32602)
+
+    def test_mixed_batches_and_non_object_params(self):
+        # Mixed batch: valid request, notification, client response, invalid item -> single array
+        # containing only the two items that expect an answer.
+        self.client.write(
+            [
+                {"jsonrpc": "2.0", "id": "b1", "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": "resp-ignore", "result": {}},
+                "not-a-request",
+            ]
+        )
+        mixed = self.client.find(
+            lambda m: isinstance(m, list) and any(x.get("id") == "b1" for x in m)
+        )
+        self.assertEqual(
+            mixed,
+            [
+                {"jsonrpc": "2.0", "id": "b1", "result": {}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Not a JSON-RPC request"},
+                },
+            ],
+        )
+        # All-invalid batch still emits a single JSON array of -32600 errors.
+        self.client.write([1, {}])
+        invalid_batch = self.client.find(
+            lambda m: isinstance(m, list)
+            and len(m) == 2
+            and all(x.get("id") is None and x["error"]["code"] == -32600 for x in m)
+        )
+        self.assertEqual(len(invalid_batch), 2)
+        # All-notification batch emits nothing.
+        before = len(self.client.messages)
+        self.client.write([{"jsonrpc": "2.0", "method": "notifications/initialized"}])
+        # Non-object params on requests with "id" get -32602; None and [] are accepted.
+        for params in (["x"], "x", 7, True, 0, ""):
+            for method in ("tools/call", "tools/list", "ping"):
+                with self.subTest(method=method, params=params):
+                    reply = self.client.request(method, params)
+                    self.assertEqual(reply["error"]["code"], -32602)
+                    self.assertEqual(reply["error"]["message"], "params must be an object")
+        # Notifications with non-object params are silently ignored.
+        self.client.notify("notifications/cancelled", ["not-a-dict"])
+        self.client.notify("tools/call", ["x"])
+        for params in (None, []):
+            self.assertEqual(len(self.client.request("tools/list", params)["result"]["tools"]), 12)
+        self.assertGreater(len(self.client.messages), before)
+
+    def test_cancelled_queued_call_never_runs_handler(self):
+        # Fill all parallel slots, queue two calls, cancel both while queued, then release slots.
+        entered = threading.Barrier(mcp_stdio._MAX_PARALLEL_CALLS + 1, timeout=5)
+        release = threading.Event()
+        queued_ran = []
+
+        def slow_handler(args, call):
+            entered.wait(timeout=5)
+            release.wait(timeout=5)
+            return "ok"
+
+        def queued_handler(args, call):
+            queued_ran.append(args)
+            return "should-not-run"
+
+        slow_tool = mcp_stdio.Tool("slow", "Slow", "Slow", {}, slow_handler)
+        queued_tool = mcp_stdio.Tool(
+            "queued",
+            "Queued",
+            "Queued",
+            {"required_field": {"type": "string"}},
+            queued_handler,
+            required=("required_field",),
+        )
+        server = mcp_stdio.Server("test", "Test", "0.0.0", "", [slow_tool, queued_tool])
+        server._out = io.BytesIO()
+        answers = []
+        done = threading.Condition()
+
+        def record(value):
+            with done:
+                answers.append(value)
+                done.notify_all()
+
+        for i in range(mcp_stdio._MAX_PARALLEL_CALLS):
+            server._dispatch(
+                {"jsonrpc": "2.0", "id": f"s{i}", "method": "tools/call", "params": {"name": "slow"}},
+                record,
+            )
+        entered.wait(timeout=5)
+
+        # Queue one valid call and one with missing required args; cancel both before a slot opens.
+        server._dispatch(
+            {
+                "jsonrpc": "2.0",
+                "id": "q-valid",
+                "method": "tools/call",
+                "params": {"name": "queued", "arguments": {"required_field": "x"}},
+            },
+            record,
+        )
+        server._dispatch(
+            {
+                "jsonrpc": "2.0",
+                "id": "q-bad-args",
+                "method": "tools/call",
+                "params": {"name": "queued", "arguments": {}},
+            },
+            record,
+        )
+        server._dispatch(
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "q-valid"}},
+            lambda _: None,
+        )
+        server._dispatch(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": "q-bad-args"},
+            },
+            lambda _: None,
+        )
+        release.set()
+
+        expected_total = mcp_stdio._MAX_PARALLEL_CALLS + 2
+        with done:
+            self.assertTrue(
+                done.wait_for(lambda: len(answers) == expected_total, timeout=5),
+                f"Only got {len(answers)} answers",
+            )
+        self.assertEqual(queued_ran, [])
+        non_null = [a for a in answers if a is not None]
+        self.assertEqual(len(non_null), mcp_stdio._MAX_PARALLEL_CALLS)
+        self.assertEqual(
+            {a["id"] for a in non_null}, {f"s{i}" for i in range(mcp_stdio._MAX_PARALLEL_CALLS)}
+        )
 
     def test_tool_list_is_complete_and_says_what_costs(self):
         listing = self.client.request("tools/list")["result"]["tools"]
@@ -276,13 +429,31 @@ class ToolsTest(ServerCase):
     def test_embed_and_rank(self):
         said = self.client.said("opengateway_embed", {"texts": ["a", "bb"] * 100})
         self.assertEqual((said["count"], said["dimensions"]), (200, 2))
-        self.assertEqual(len(self.gateway.posts("/embeddings")), 2)
+        bodies = [json.loads(req[3]) for req in self.gateway.posts("/embeddings")]
+        self.assertEqual(len(bodies), 2)
+        for body in bodies:
+            self.assertNotIn("input_type", body)
+            self.assertEqual(body["extra"], {"input_type": "document"})
         saved = json.loads(self.read(said["saved_to"]))
         self.assertEqual([row["embedding"][0] for row in saved["data"][:2]], [1.0, 2.0])
+        self.client.said(
+            "opengateway_embed", {"texts": ["q"], "input_type": "query", "dimensions": 64}
+        )
+        query_body = json.loads(self.gateway.posts("/embeddings")[-1][3])
+        self.assertNotIn("input_type", query_body)
+        self.assertEqual(query_body["extra"], {"input_type": "query"})
+        self.assertEqual(query_body["dimensions"], 64)
         arguments = {"query": "aaaa", "documents": ["a", "bbbb", "cc"]}
         said = self.client.said("opengateway_embed", arguments)
         self.assertEqual([row["index"] for row in said["ranking"]], [1, 2, 0])
         self.assertNotIn("saved_to", said)
+        rank_bodies = [json.loads(req[3]) for req in self.gateway.posts("/embeddings")[-2:]]
+        for body in rank_bodies:
+            self.assertNotIn("input_type", body)
+        self.assertEqual(
+            [body["extra"] for body in rank_bodies],
+            [{"input_type": "query"}, {"input_type": "document"}],
+        )
 
     def test_free_look_ups(self):
         self.assertEqual(self.client.said("opengateway_credits")["balance"], 12.34)
@@ -391,6 +562,21 @@ class MoneyTest(ServerCase):
         self.client.said("opengateway_embed", {"texts": texts})
         sizes = [len(json.loads(r[3])["input"]) for r in self.gateway.posts("/embeddings")]
         self.assertEqual(sizes, [128, 72, 72])
+
+    def test_a_paid_query_survives_a_failure_of_the_documents(self):
+        documents = [f"text {i}" for i in range(200)]
+        arguments = {"query": "which?", "documents": documents}
+        real = lambda h, b: self.gateway.answer(h, "/embeddings", b)
+        self.gateway.next("/embeddings", real, error(500, ""), real, error(500, ""))
+        self.client.refused("opengateway_embed", arguments)  # The query and no documents.
+        self.client.refused("opengateway_embed", arguments)  # 128 of the documents.
+        said = self.client.said("opengateway_embed", arguments)
+        self.assertEqual((said["count"], said["usage"]), (200, {"prompt_tokens": 201}))
+        sizes = [len(json.loads(r[3])["input"]) for r in self.gateway.posts("/embeddings")]
+        self.assertEqual(sizes, [1, 128, 128, 72, 72])
+        self.client.said("opengateway_embed", arguments)  # A new wish, and nothing is left.
+        sizes = [len(json.loads(r[3])["input"]) for r in self.gateway.posts("/embeddings")]
+        self.assertEqual(sizes[5:], [1, 128, 72])
 
     def test_failed_download_does_not_lose_the_video(self):
         self.client.said("opengateway_start_video", {"prompt": "x"})

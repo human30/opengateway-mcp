@@ -426,11 +426,14 @@ export default [
     "wait_seconds": {
      "type": "integer",
      "minimum": 0,
-     "maximum": 480,
+     "maximum": 120,
      "description": "How long to wait here for it to finish. Default 45."
     }
    },
-   "additionalProperties": false
+   "additionalProperties": false,
+   "required": [
+    "job_id"
+   ]
   },
   "annotations": {
    "title": "Check or fetch a video",
@@ -508,6 +511,8 @@ export default [
         "items": {
          "type": "string"
         },
+        "minItems": 2,
+        "maxItems": 10,
         "description": "score: two to ten levels in words, from low to high."
        }
       },

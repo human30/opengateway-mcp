@@ -50,7 +50,7 @@ All costs come out of your OpenGateway balance. Prices are as seen on OpenGatewa
 
 **If a model is blocked, another one answers.** `opengateway_chat` moves on to GPT-6 Luna and then Claude Haiku 5.5, both at $0.10 input and $0.50 output per 1 million tokens, three to four times the default model's price. The answer says which model it came from and at what price. For a web search only GPT-6 Luna stands in, because Claude Haiku's page names no search price. It moves on only when the first model was refused, never when your request itself was, and a name you mistyped stays an error that lists similar names. To allow no stand-in, say so ("only with this model"), or set `OPENGATEWAY_CHAT_FALLBACKS` to `none`.
 
-**You can ask several models at once.** Say "ask GPT-6 Luna and Claude Haiku the same thing and compare" and up to five models answer at the same time, their answers under each other. Each of them is billed, and the result shows the total. If one fails, you still get the others, and nobody stands in for it.
+**You can ask several models at once.** Say "ask GPT-6 Luna and Claude Haiku the same thing and compare" and up to five models answer at the same time, their answers under each other. Each of them is billed, and the result shows the total, or what is known of it and what is missing. If one fails, you still get the others, and nobody stands in for it.
 
 **You can carry on a chat.** Say "ask that model again" and the earlier questions and answers go out once more with the new one, because models remember nothing by themselves. So a long chat costs more input each time, but models charge less for what is still in their cache. OpenGateway documents five minutes for that; Eco still had it after 58 minutes when we measured on 2026-12-25. The result shows how many tokens came from the cache. Changing the model, the reasoning effort or web search starts the cache over. Chats are kept on your computer for 24 hours, see [below](#how-it-protects-your-money-and-files).
 
@@ -86,8 +86,8 @@ In any app that supports stdio MCP, add it like this.
   "mcpServers": {
     "opengateway": {
       "command": "python3",
-      "args": ["/내려받은/경로/opengateway-mcp/scripts/server.py"],
-      "env": { "OPENGATEWAY_API_KEY": "여기에 키" }
+      "args": ["/path/to/opengateway-mcp/scripts/server.py"],
+      "env": { "OPENGATEWAY_API_KEY": "YOUR_OPENGATEWAY_API_KEY" }
     }
   }
 }
@@ -117,7 +117,7 @@ billed to that key's balance. Tool calls without a key are rejected; discovery
   "mcpServers": {
     "opengateway": {
       "url": "https://og-mcp.vamp.workers.dev/mcp",
-      "headers": { "Authorization": "Bearer 여기에 키" }
+      "headers": { "Authorization": "Bearer YOUR_OPENGATEWAY_API_KEY" }
     }
   }
 }
@@ -151,10 +151,11 @@ is unchanged.
 
 ## Code
 
-It's in `scripts/opengateway_mcp`. `mcp_stdio.py` (MCP protocol), `web.py` (HTTP), `files.py` (file protection), `once.py` (double-charge prevention), and `jobs.py` (job records) don't know anything about OpenGateway, so they can be copied as-is into another MCP server. `api.py` (requests and pricing), `chat.py` (chat requests, stand-in models, web search), `talks.py` (chats that can be carried on), `schemas.py` (tool descriptions and input formats), `tools.py` (tool execution), and `video_orders.py` (video ordering and recovery) are OpenGateway-specific.
+It's in `scripts/opengateway_mcp`. `mcp_stdio.py` (MCP protocol), `web.py` (HTTP), `files.py` (file protection), `once.py` (double-charge prevention), and `jobs.py` (job records) don't know anything about OpenGateway, so they can be copied as-is into another MCP server. `api.py` (requests and pricing), `chat.py` (chat requests, stand-in models, web search), `talks.py` (chats that can be carried on), `schemas.py` (tool descriptions and input formats), `tools.py` (tool execution), `hosted.py` (what the hosted servers publish differently), and `video_orders.py` (video ordering and recovery) are OpenGateway-specific.
 
 ```bash
 python3 -m unittest discover -s tests
+node --test tests/worker.test.mjs tests/worker-oauth.test.mjs
 ```
 
 The tests use only a fake server, so they cost nothing. It supports both the MCP connection methods from 2024-11-05 through 2025-11-25 and the new method from 2026-07-28.

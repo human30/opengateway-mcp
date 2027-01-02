@@ -46,6 +46,11 @@ export const SEARCH_PRICES = {
 
 export const text = (v) => ({ type: "text", text: typeof v === "string" ? v : JSON.stringify(v) });
 const number = (v) => parseFloat(v) || 0;
+// A price per token, or null when it isn't known. That is not the same as "0", which is free.
+const rate = (v) => Number.isFinite(parseFloat(v)) ? parseFloat(v) : null;
+// The catalog's "0" means free only for models billed by tokens; others have their price elsewhere.
+const chats = (model) =>
+  (model.endpoints || []).some((name) => ["chat_completions", "responses"].includes(name));
 const round = (v, digits) => Math.round(v * 10 ** digits) / 10 ** digits;
 const dollars = (v) =>
   `$${v < 1 ? v.toFixed(4).replace(/0+$/, "").replace(/\.$/, "") : v.toFixed(2)}`;
@@ -55,11 +60,12 @@ export function priceText(model) {
   const seconds = pricing.video_per_second;
   if (seconds && Object.keys(seconds).length)
     return Object.entries(seconds).map(([size, p]) => `${dollars(number(p))} per second at ${size}`).join(", ");
-  const prompt = number(pricing.prompt), completion = number(pricing.completion);
-  if (prompt || completion) {
-    const out = completion ? `, ${dollars(completion * 1e6)} out` : "";
+  const prompt = rate(pricing.prompt), completion = rate(pricing.completion);
+  if (prompt || completion || (chats(model) && (prompt ?? completion) !== null)) {
+    const shown = (price) => price === null ? "unknown" : dollars(price * 1e6);
+    const out = completion || chats(model) ? `, ${shown(completion)} out` : "";
     const discount = pricing.discount_percent ? ` (${pricing.discount_percent}% off included)` : "";
-    return `${dollars(prompt * 1e6)} in${out} per 1M tokens${discount}`;
+    return `${shown(prompt)} in${out} per 1M tokens${discount}`;
   }
   if (UNIT_PRICES[model.id]) return `${UNIT_PRICES[model.id][1]} (its page on ${UNIT_PRICES_DATE})`;
   return `not in the catalog; see https://opengateway.ai/models/${model.id}`;
@@ -70,20 +76,28 @@ export const searchPrice = (model) => SEARCH_PRICES[model]
   : `a search costs extra; see https://opengateway.ai/models/${model}`;
 
 // The cost as OpenGateway reports it, else worked out, else the price in words. `units` are
-// characters, pictures or seconds, whichever the model is billed by.
+// characters, pictures or seconds, whichever the model is billed by. When only some of the tokens
+// have a known price, their cost is a subtotal and `unpriced` names the others.
 export function costOf(entry, { units = 0, size = "", usage = null } = {}) {
   if (usage && usage.cost != null) return { cost_usd: usage.cost };
   const unit = UNIT_PRICES[entry.id];
   if (unit) return units ? { estimated_cost_usd: round(unit[0] * units, 8) } : { price: priceText(entry) };
   const pricing = entry.pricing || {};
-  for (const [name, rate] of Object.entries(pricing.video_per_second || {}))
+  for (const [name, price] of Object.entries(pricing.video_per_second || {}))
     if (name.toLowerCase() === size.toLowerCase())
-      return { estimated_cost_usd: round(number(rate) * units, 4) };
+      return { estimated_cost_usd: round(number(price) * units, 4) };
   const cached = number((usage?.prompt_tokens_details || usage?.input_tokens_details)?.cached_tokens);
-  const total = (number(usage?.prompt_tokens ?? usage?.input_tokens) - cached) * number(pricing.prompt) +
-    cached * number(pricing.input_cache_read || pricing.prompt) +
-    number(usage?.completion_tokens ?? usage?.output_tokens) * number(pricing.completion);
-  return total ? { estimated_cost_usd: round(total, 8) } : { price: priceText(entry) };
+  const billed = [
+    ["input tokens", number(usage?.prompt_tokens ?? usage?.input_tokens) - cached, rate(pricing.prompt)],
+    ["input tokens", cached, rate(pricing.input_cache_read) ?? rate(pricing.prompt)],
+    ["output tokens", number(usage?.completion_tokens ?? usage?.output_tokens), rate(pricing.completion)],
+  ].filter(([, count]) => count);
+  const unpriced = [...new Set(billed.filter(([, , price]) => price === null).map(([name]) => name))];
+  const total = billed.reduce((all, [, count, price]) => all + count * (price ?? 0), 0);
+  if (unpriced.length && total) return { estimated_known_subtotal_cost_usd: round(total, 8), unpriced };
+  if (!unpriced.length && (total || (billed.length && chats(entry))))
+    return { estimated_cost_usd: round(total, 8) };
+  return { price: priceText(entry) };
 }
 
 // A rough count, rather too high than too low: four letters a token, or one other sign.
@@ -104,8 +118,11 @@ export function estimate(entry, { units = 0, size = "", words = "", limit = 0 } 
     if ("estimated_cost_usd" in read) {
       result.about_input_tokens = tokens;
       result.estimated_input_cost_usd = read.estimated_cost_usd;
-      if (limit) result.estimated_cost_at_full_length_usd =
-        costOf(entry, { usage: { input_tokens: tokens, output_tokens: limit } }).estimated_cost_usd;
+      if (limit) {
+        const full = costOf(entry, { usage: { input_tokens: tokens, output_tokens: limit } });
+        if ("estimated_cost_usd" in full) result.estimated_cost_at_full_length_usd = full.estimated_cost_usd;
+        else result.unpriced = ["output tokens"];
+      }
     }
   }
   return result;

@@ -16,8 +16,9 @@ from http.server import ThreadingHTTPServer
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 from fake_gateway import KEY, Gateway
+from stdio_client import ROOT
 from opengateway_mcp.api import Settings
-from opengateway_mcp.mcp_http import HostedApp, extract_key, make_handler
+from opengateway_mcp.mcp_http import HostedApp, _RateLimiter, extract_key, make_handler
 
 OTHER_KEY = "another-users-key-9876543210"
 
@@ -81,10 +82,73 @@ class HostedTest(HostedCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(answer["result"]["tools"]), 12)
 
+    def test_it_publishes_only_what_works_here(self):
+        _, answer = self.post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        here = {tool["name"]: tool for tool in answer["result"]["tools"]}
+        for tool in here.values():
+            options = set(tool["inputSchema"]["properties"])
+            local = {"save_to", "preview", "files", "conversation"}
+            self.assertFalse(options & local, tool["name"])
+        words = r"(?i)absolute (folder|path)|file path|save_to|this computer|JSON file"
+        self.assertNotRegex(json.dumps(here), words)
+        with open(os.path.join(ROOT, "worker", "src", "tools.js"), encoding="utf-8") as handle:
+            listing = json.loads(handle.read().split("export default ", 1)[1].rstrip(";\n"))
+        worker = {tool["name"]: tool for tool in listing}
+        self.assertEqual(list(here), list(worker))
+        # This server has a list of orders, waits longer and takes larger requests.
+        status, speech = "opengateway_video_status", "opengateway_transcribe"
+        self.assertEqual({name for name in here if here[name] != worker[name]}, {status, speech})
+        self.assertNotIn("required", here[status]["inputSchema"])
+        self.assertEqual(here[status]["inputSchema"]["properties"]["wait_seconds"]["maximum"], 480)
+        self.assertIn("Without job_id it lists", here[status]["description"])
+        self.assertEqual(here[speech]["inputSchema"], worker[speech]["inputSchema"])
+        _, answer = self.call(status, key=KEY)
+        self.assertIn("No video has been ordered", answer["result"]["content"][0]["text"])
+
+    def test_params_that_are_no_object_get_an_answer(self):
+        self.app.limiter = _RateLimiter(burst=1000)  # More messages than one caller may send.
+        for method in ("tools/call", "tools/list"):
+            for params in (["opengateway_credits"], "opengateway_credits", 7, True, 0, ""):
+                with self.subTest(method, params=params):
+                    message = {"jsonrpc": "2.0", "id": 5, "method": method, "params": params}
+                    for key in (KEY, None):
+                        status, answer = self.post(message, key=key)
+                        self.assertEqual((status, answer["id"]), (200, 5))
+                        self.assertEqual(answer["error"]["code"], -32602)
+        note = {"jsonrpc": "2.0", "method": "tools/call", "params": ["x"]}
+        self.assertEqual(self.post(note, key=KEY), (202, None))
+        self.assertEqual(self.post(note, key=None), (202, None))
+        keyless_note = {
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "opengateway_credits", "arguments": {}},
+        }
+        self.assertEqual(self.post(keyless_note, key=None), (202, None))
+        for params in (None, []):
+            message = {"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": params}
+            self.assertEqual(len(self.post(message)[1]["result"]["tools"]), 12)
+        for message in ("text", 7, None, {}, {"id": 1}):
+            self.assertEqual(self.post(message)[1]["error"]["code"], -32600)
+        self.assertEqual(self.gateway.requests, [])
+
     def test_keyless_tool_call_rejected_and_never_billed(self):
         status, answer = self.call("opengateway_credits")
         self.assertEqual(status, 401)
         self.assertIn("holds no OpenGateway key", answer["error"]["message"])
+        self.assertEqual(self.gateway.requests, [])
+
+    def test_keyless_tool_call_notification_returns_202_empty(self):
+        body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"name": "opengateway_credits", "arguments": {}},
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(self.url, data=body, method="POST")
+        request.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            self.assertEqual((reply.status, reply.read()), (202, b""))
         self.assertEqual(self.gateway.requests, [])
 
     def test_byok_key_is_the_one_sent(self):

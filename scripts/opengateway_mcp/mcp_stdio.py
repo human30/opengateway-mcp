@@ -279,14 +279,10 @@ class Server:
 
     def _receive(self, message: Any) -> None:
         if isinstance(message, list):
-            requests = [
-                m
-                for m in message
-                if isinstance(m, dict) and "id" in m and isinstance(m.get("method"), str)
-            ]
-            batch = _Batch(len(requests), self._emit)
             if not message:
                 self._emit(_error(None, RpcError(INVALID_REQUEST, "Empty batch")))
+                return
+            batch = _Batch(sum(1 for item in message if _wants_answer(item)), self._emit)
             for item in message:
                 self._dispatch(item, batch.add)
             return
@@ -295,19 +291,26 @@ class Server:
     def _dispatch(self, message: Any, answer: Callable[[Optional[dict[str, Any]]], Any]) -> None:
         if not isinstance(message, dict) or not isinstance(message.get("method"), str):
             if not (isinstance(message, dict) and ("result" in message or "error" in message)):
-                self._emit(_error(None, RpcError(INVALID_REQUEST, "Not a JSON-RPC request")))
+                answer(_error(None, RpcError(INVALID_REQUEST, "Not a JSON-RPC request")))
             return
         method = message["method"]
-        params = message.get("params")
-        params = params if isinstance(params, dict) else {}
+        raw_params = message.get("params")
         if "id" not in message:
-            if method == "notifications/cancelled":
+            if method == "notifications/cancelled" and isinstance(raw_params, dict):
                 with self._calls_lock:
-                    call = self._calls.get(_key(params.get("requestId")))
+                    call = self._calls.get(_key(raw_params.get("requestId")))
                 if call:
                     call.cancelled.set()
             return
         request_id = message["id"]
+        # MCP takes only objects. An empty array is what some clients make of an empty object.
+        if raw_params is None or raw_params == []:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            answer(_error(request_id, RpcError(INVALID_PARAMS, "params must be an object")))
+            return
         try:
             modern = self._modern_version(params) or method == "server/discover"
             if method == "tools/call":
@@ -401,6 +404,7 @@ class Server:
 
     def _run_tool(self, tool: Tool, arguments: Any, call: Call) -> Optional[dict[str, Any]]:
         try:
+            call.check()
             checked = check_arguments(tool.schema, {} if arguments is None else arguments)
             content = _as_content(tool.handler(checked, call))
             failed = False
@@ -431,6 +435,12 @@ class Server:
                     },
                 }
             )
+
+
+def _wants_answer(message: Any) -> bool:
+    if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+        return not (isinstance(message, dict) and ("result" in message or "error" in message))
+    return "id" in message
 
 
 def _key(request_id: Any) -> Any:
