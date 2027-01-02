@@ -202,9 +202,69 @@ class SameOnBothServers:
         arguments = {"prompt": "hi", "models": [ECO, LUNA], "estimate_only": True}
         shown = self.client.said(CHAT, arguments)
         self.assertEqual(shown["unpriced_models"], [LUNA])
-        self.assertIn(f"No sum includes {LUNA}", shown["note"])
+        self.assertIn(f"Not every price of {LUNA} is known", shown["note"])
         self.assertIn("known_subtotal_estimated_input_cost_usd", shown)
         self.assertNotIn("total_estimated_input_cost_usd", shown)
+
+    def prices(self, **pricing):
+        """A catalog with these prices for Luna, and answers that don't name their cost."""
+        models = [dict(m, pricing=pricing) if m["id"] == LUNA else m for m in MODELS]
+        self.gateway.next("/models", lambda http, _: http.send(200, {"data": models}))
+
+        def rule(http, body):
+            usage = {"prompt_tokens": 3, "completion_tokens": 5}
+            choice = {"delta": {"content": "hi"}, "finish_reason": "stop"}
+            http.stream([{"model": json.loads(body)["model"], "choices": [choice], "usage": usage}])
+
+        self.gateway.next("/chat/completions", *[rule] * 4)
+
+    def test_a_missing_output_price_is_not_free(self):
+        self.prices(prompt="0.002", completion=None)
+        luna = self.details(model=LUNA, fallbacks=[])
+        self.assertEqual(luna["estimated_known_subtotal_cost_usd"], 0.006)
+        self.assertEqual(luna["unpriced"], ["output tokens"])
+        self.assertNotIn("estimated_cost_usd", luna)
+        self.assertIn("leaves out the output tokens", luna["note"])
+        details = self.details(models=[ECO, LUNA])
+        self.assertFalse(details["cost_complete"])
+        self.assertEqual(details["estimated_known_subtotal_cost_usd"], 0.00600069)
+        reason = "the price of its output tokens isn't known here"
+        self.assertEqual(details["unknown_costs"], [{"model": LUNA, "reason": reason}])
+        self.assertNotIn("estimated_total_cost_usd", details)
+
+        arguments = {"prompt": "hi", "models": [ECO, LUNA], "estimate_only": True}
+        shown = self.client.said(CHAT, arguments)
+        self.assertIn("$2000.00 in, unknown out", shown["models"][1]["price"])
+        self.assertIn("total_estimated_input_cost_usd", shown)  # All of the input has a price.
+        shown = self.client.said(CHAT, dict(arguments, max_output_tokens=10))
+        self.assertEqual(shown["models"][1]["unpriced"], ["output tokens"])
+        self.assertEqual(shown["unpriced_models"], [LUNA])
+        self.assertIn("total_estimated_input_cost_usd", shown)
+        self.assertIn("known_subtotal_estimated_cost_at_full_length_usd", shown)
+        self.assertNotIn("total_estimated_cost_at_full_length_usd", shown)
+
+    def test_a_missing_input_price_is_not_free(self):
+        self.prices(completion="0.002")
+        details = self.details(models=[ECO, LUNA])
+        self.assertEqual(details["answers"][1]["unpriced"], ["input tokens"])
+        self.assertEqual(details["estimated_known_subtotal_cost_usd"], 0.01000069)
+        self.assertFalse(details["cost_complete"])
+
+    def test_a_price_of_zero_is_known(self):
+        for number, pricing in enumerate((
+            {"prompt": "0.002", "completion": "0"},
+            {"prompt": 0.002, "completion": 0},
+            {"prompt": "0", "completion": "0"},
+        )):
+            with self.subTest(pricing):
+                self.client = self.start()
+                self.prices(**pricing)
+                cost = 0.006 if number < 2 else 0
+                details = self.details(f"{number}", models=[ECO, LUNA])
+                self.assertEqual(details["answers"][1]["estimated_cost_usd"], cost)
+                self.assertTrue(details["cost_complete"])
+                self.assertEqual(details["estimated_total_cost_usd"], round(cost + 0.00000069, 8))
+                self.gateway.rules.clear()
 
     def test_only_unknown_prices_make_no_sum(self):
         event = {"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}

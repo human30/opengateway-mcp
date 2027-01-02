@@ -10,6 +10,7 @@ import {
   DEFAULTS, HttpFailure, MAYBE_BILLED, ToolError, UNIT_PRICES, closeNames, costOf, estimate, priceText, text,
   unanswered,
 } from "./common.js";
+import { Reservations, canonical } from "./once.js";
 import TOOLS from "./tools.js";
 
 const BASE = "https://apis.opengateway.ai/v1";
@@ -25,7 +26,8 @@ const RATE_PER_MINUTE = 60;
 const PAID_TIMEOUT_MS = 300000;
 const ATTEMPTS = 3;
 const JOIN_TIMEOUT_MS = PAID_TIMEOUT_MS;
-const RESERVED_MS = 3 * PAID_TIMEOUT_MS;
+// No step of a paid request takes longer than PAID_TIMEOUT_MS, so one this silent was cut off.
+const SILENT_MS = 3 * PAID_TIMEOUT_MS;
 const INSTRUCTIONS =
   "OpenGateway tools over hosted MCP: chat with many models, text to speech, transcription, " +
   "images, video, judgments, embeddings, balance and prices. This server holds no key; " +
@@ -150,9 +152,11 @@ function b64encode(raw) {
 // --- upstream ----------------------------------------------------------------
 class Api {
   // `keep` lets a paid request end and be remembered after its client has gone.
-  constructor(key, keep = () => {}) { this.key = key; this.keep = keep; }
+  // `progress` is called at every step, so that a long request keeps its reservation.
+  constructor(key, keep = () => {}) { this.key = key; this.keep = keep; this.progress = () => {}; }
   redact(s) { return this.key ? String(s).split(this.key).join("[API key]") : String(s); }
   fetch(path, init, timeoutMs) {
+    this.progress();
     return fetch(BASE + path, {
       ...init,
       headers: { Accept: "*/*", Authorization: `Bearer ${this.key}`, ...(init.headers || {}) },
@@ -201,6 +205,7 @@ class Api {
       let reply;
       try { reply = await this.fetch(path, init, PAID_TIMEOUT_MS); }
       catch (e) { throw unanswered(e.name); }
+      this.progress();
       if (reply.ok) return reply;
       const failure = await this.failure(reply);
       if (attempt === ATTEMPTS || !turnedAway(failure.status, failure.code)) {
@@ -250,16 +255,7 @@ class Api {
 const turnedAway = (status, code) => (status === 529 && code === "overloaded") ||
   (status === 429 && code === "concurrency_limit_exceeded") || (status === 503 && code === "budget_unavailable");
 
-// JSON that doesn't depend on the order in which an object's keys were written. Arrays keep theirs.
-function canonical(value) {
-  if (Array.isArray(value)) return `[${value.map((item) => canonical(item ?? null)).join(",")}]`;
-  if (!value || typeof value !== "object") return JSON.stringify(value);
-  const names = Object.keys(value).filter((name) => value[name] !== undefined).sort();
-  return `{${names.map((name) => `${JSON.stringify(name)}:${canonical(value[name])}`).join(",")}}`;
-}
-
-// The paid requests running in this isolate, by their fingerprint.
-const running = new Map();
+const running = new Reservations(SILENT_MS);
 
 // Duplicate-payment guard: the same key and the same paid request join the one that is running,
 // or get its result for an hour, instead of being billed again. `wanted` is what the request
@@ -269,27 +265,22 @@ const running = new Map();
 async function dedupe(api, tool, wanted, work) {
   const digest = await sha256(api.key + "\n" + tool + "\n" + canonical(wanted));
   // Nothing may be awaited between this look-up and the reservation below.
-  const first = running.get(digest);
-  if (first && Date.now() - first.since < RESERVED_MS) return reused(await joined(first.outcome));
+  const first = running.find(digest);
+  if (first) return reused(await joined(first.outcome));
   const cacheKey = new Request(`https://og-mcp.internal/paid/${digest}`);
   const cache = caches.default;
-  const entry = { since: Date.now() };
-  entry.outcome = (async () => {
-    try {
-      const hit = await cache.match(cacheKey).catch(() => null);
-      if (hit) return { content: await hit.json(), old: true };
-      const content = await work();
-      await cache.put(cacheKey, new Response(JSON.stringify(content), {
-        headers: { "Cache-Control": "max-age=3600", "Content-Type": "application/json" },
-      })).catch(() => {});
-      return { content };
-    } finally {
-      if (running.get(digest) === entry) running.delete(digest);
-    }
-  })();
-  running.set(digest, entry);
-  api.keep(entry.outcome.catch(() => {}));
-  const { content, old } = await entry.outcome;
+  const outcome = running.run(digest, async (progress) => {
+    api.progress = progress;
+    const hit = await cache.match(cacheKey).catch(() => null);
+    if (hit) return { content: await hit.json(), old: true };
+    const content = await work();
+    await cache.put(cacheKey, new Response(JSON.stringify(content), {
+      headers: { "Cache-Control": "max-age=3600", "Content-Type": "application/json" },
+    })).catch(() => {});
+    return { content };
+  });
+  api.keep(outcome.catch(() => {}));
+  const { content, old } = await outcome;
   return old ? reused(content) : content;
 }
 
@@ -629,6 +620,7 @@ async function imageTool(api, args, sources) {
     const items = (payload.data || []).filter((i) => i && (i.b64_json || i.url));
     const content = [], problems = [];
     for (const item of items) {
+      api.progress();
       try {
         let raw;
         if (item.b64_json) {

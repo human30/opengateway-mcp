@@ -251,15 +251,22 @@ class Toolbox:
             notes.append("The pictures are billed as input tokens too and aren't counted here.")
         total: dict[str, Any] = {}
         if several:
-            unpriced = [row["model"] for row in rows if "estimated_input_cost_usd" not in row]
-            # A sum that leaves a model out must not pass for the price of all.
-            kind = "known_subtotal" if unpriced else "total"
-            for name in ("estimated_input_cost_usd", "estimated_cost_at_full_length_usd"):
-                if any(name in row for row in rows):
-                    total[f"{kind}_{name}"] = round(sum(row.get(name, 0.0) for row in rows), 8)
+            wanted = ["estimated_input_cost_usd"]
+            if args.get("max_output_tokens"):
+                wanted.append("estimated_cost_at_full_length_usd")
+            for name in wanted:
+                priced = [row[name] for row in rows if name in row]
+                # A sum that leaves a model out must not pass for the price of all.
+                kind = "known_subtotal" if len(priced) < len(rows) else "total"
+                if priced:
+                    total[f"{kind}_{name}"] = round(sum(priced), 8)
+            unpriced = [row["model"] for row in rows if not all(name in row for name in wanted)]
             if unpriced:
                 total["unpriced_models"] = unpriced
-                notes.append(f"No sum includes {', '.join(unpriced)}: the price isn't known here.")
+                notes.append(
+                    f"Not every price of {', '.join(unpriced)} is known here; a known subtotal "
+                    "leaves that out."
+                )
             if total and args.get("web_search") is True:
                 notes.append("Web searches cost extra and aren't in the sums.")
         note = {"note": " ".join(notes)} if notes else {}
@@ -284,7 +291,10 @@ class Toolbox:
                 result["estimated_input_cost_usd"] = read["estimated_cost_usd"]
             if limit and "estimated_cost_usd" in read:
                 full = self.api.cost(model, usage=dict(usage, output_tokens=limit))
-                result["estimated_cost_at_full_length_usd"] = full["estimated_cost_usd"]
+                if "estimated_cost_usd" in full:
+                    result["estimated_cost_at_full_length_usd"] = full["estimated_cost_usd"]
+                else:
+                    result["unpriced"] = ["output tokens"]
         return result
 
     def _about_answer(self, result: dict[str, Any], search: bool) -> list[str]:
@@ -302,6 +312,11 @@ class Toolbox:
             notes.append(
                 f"{asked} could not answer, so {model} did, at {self.api.price(model)} instead "
                 f"of {self.api.price(asked)}. Tell the user."
+            )
+        if result.get("unpriced"):
+            notes.append(
+                f"The estimate leaves out the {' and '.join(result['unpriced'])}, whose price "
+                "isn't known here."
             )
         if search and not result.get("searches") and not result.get("sources"):
             notes.append("Nothing shows that the model searched the web; don't call this current.")
@@ -1032,19 +1047,25 @@ def _total(rows: list[dict[str, Any]], search: bool) -> dict[str, Any]:
     """What ``rows`` cost together, called a total only when no charge is missing from it."""
     unknown, known, exact = [], [], True
     for row in rows:
-        reason = ""
+        reasons = []
+        estimated = row.get("estimated_cost_usd", row.get("estimated_known_subtotal_cost_usd"))
         if "error" in row:
-            reason = "the request failed and may have been billed" if row["maybe_billed"] else ""
+            if row["maybe_billed"]:
+                reasons.append("the request failed and may have been billed")
         elif "cost_usd" in row:
             known.append(float(row["cost_usd"]))
-        elif "estimated_cost_usd" in row:
-            known.append(float(row["estimated_cost_usd"]))
+        elif estimated is not None:
+            known.append(float(estimated))
             exact = False
-            reason = "the estimate leaves out the web search" if search else ""
+            if row.get("unpriced"):
+                names = " and ".join(row["unpriced"])
+                reasons.append(f"the price of its {names} isn't known here")
+            if search:
+                reasons.append("the estimate leaves out the web search")
         else:
-            reason = "the price isn't known here"
-        if reason:
-            unknown.append({"model": row["model"], "reason": reason})
+            reasons.append("the price isn't known here")
+        if reasons:
+            unknown.append({"model": row["model"], "reason": "; ".join(reasons)})
     result: dict[str, Any] = {"cost_complete": not unknown}
     if known:
         name = ("" if exact else "estimated_") + ("known_subtotal" if unknown else "total")

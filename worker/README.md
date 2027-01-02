@@ -12,7 +12,8 @@ holds what the hosted servers publish differently: no `save_to`, `preview`, `fil
 and `conversation`, and here a required `job_id` and a shorter wait for videos. After changing schemas, run `python3 worker/build_tools.py`; a test
 fails while they differ. Handlers in `src/index.js` mirror
 `scripts/opengateway_mcp/tools.py` against the same upstream API, `src/chat.js`
-mirrors `chat.py`, and `src/common.js` holds the models and prices of `api.py`.
+mirrors `chat.py`, `src/once.js` is the
+counterpart of `once.py`, and `src/common.js` holds the models and prices of `api.py`.
 `tests/test_chat.py` runs the same tests against both servers (the Worker's
 part needs Node.js), and `tests/worker.test.mjs` covers what only the Worker does.
 
@@ -37,6 +38,8 @@ This is best effort. Running requests are known only within one isolate (a `Map`
 and results only within one colo (Cache API), so identical requests that arrive at the same
 moment in different isolates can both be billed. Only shared state such as a Durable Object
 could rule that out. Joining needs `handle_cross_request_promise_resolution`, which the
-`compatibility_date` in `wrangler.toml` switches on. If Cloudflare ends the first request
-early, those who joined it get an error after 5 minutes that says it may have been billed,
-and 15 minutes after it began the request can be made again.
+`compatibility_date` in `wrangler.toml` switches on. A request stays reserved for as long as
+it makes progress, which every step with OpenGateway counts as; no step may take longer than
+5 minutes. Those who joined get an error after 5 minutes without an answer, which says that
+it may have been billed. If Cloudflare ends the first request early, its reservation is
+dropped after 15 minutes of silence and the request can be made again.

@@ -181,6 +181,8 @@ export async function aboutAnswer(api, facts, args) {
   if (facts.instead_of)
     notes.push(`${facts.instead_of} could not answer, so ${model} did, at ${priceText(entry)} instead of ` +
       `${priceText(await api.entry(facts.instead_of))}. Tell the user.`);
+  if (details.unpriced)
+    notes.push(`The estimate leaves out the ${details.unpriced.join(" and ")}, whose price isn't known here.`);
   if (search && !facts.searches && !facts.sources)
     notes.push("Nothing shows that the model searched the web; don't call this current.");
   else if (search && !("cost_usd" in details))
@@ -219,15 +221,17 @@ function totalOf(rows, search) {
   const unknown = [], known = [];
   let exact = true;
   for (const row of rows) {
-    let reason = "";
-    if (row.error) reason = row.maybe_billed ? "the request failed and may have been billed" : "";
-    else if ("cost_usd" in row) known.push(row.cost_usd);
-    else if ("estimated_cost_usd" in row) {
-      known.push(row.estimated_cost_usd);
+    const reasons = [], estimated = row.estimated_cost_usd ?? row.estimated_known_subtotal_cost_usd;
+    if (row.error) {
+      if (row.maybe_billed) reasons.push("the request failed and may have been billed");
+    } else if ("cost_usd" in row) known.push(row.cost_usd);
+    else if (estimated != null) {
+      known.push(estimated);
       exact = false;
-      reason = search ? "the estimate leaves out the web search" : "";
-    } else reason = "the price isn't known here";
-    if (reason) unknown.push({ model: row.model, reason });
+      if (row.unpriced) reasons.push(`the price of its ${row.unpriced.join(" and ")} isn't known here`);
+      if (search) reasons.push("the estimate leaves out the web search");
+    } else reasons.push("the price isn't known here");
+    if (reasons.length) unknown.push({ model: row.model, reason: reasons.join("; ") });
   }
   const result = { cost_complete: !unknown.length };
   if (known.length)
@@ -254,14 +258,19 @@ export async function chatPrice(api, args, lines, prompt, images, several) {
   const noted = () => notes.length ? { note: notes.join(" ") } : {};
   if (!several) return { ...rows[0], ...noted(), if_blocked: spare };
   const { estimate_only } = rows[0], total = {};
-  const unpriced = rows.filter((row) => !("estimated_input_cost_usd" in row)).map((row) => row.model);
+  const wanted = ["estimated_input_cost_usd"];
+  if (args.max_output_tokens) wanted.push("estimated_cost_at_full_length_usd");
   // A sum that leaves a model out must not pass for the price of all.
-  for (const name of ["estimated_input_cost_usd", "estimated_cost_at_full_length_usd"])
-    if (rows.some((row) => name in row))
-      total[`${unpriced.length ? "known_subtotal" : "total"}_${name}`] = sum(rows.map((row) => row[name]));
+  for (const name of wanted) {
+    const priced = rows.filter((row) => name in row);
+    if (priced.length)
+      total[`${priced.length < rows.length ? "known_subtotal" : "total"}_${name}`] =
+        sum(priced.map((row) => row[name]));
+  }
+  const unpriced = rows.filter((row) => !wanted.every((name) => name in row)).map((row) => row.model);
   if (unpriced.length) {
     total.unpriced_models = unpriced;
-    notes.push(`No sum includes ${unpriced.join(", ")}: the price isn't known here.`);
+    notes.push(`Not every price of ${unpriced.join(", ")} is known here; a known subtotal leaves that out.`);
   }
   if (Object.keys(total).length && args.web_search === true)
     notes.push("Web searches cost extra and aren't in the sums.");

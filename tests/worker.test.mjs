@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import worker from "../worker/src/index.js";
+import { Reservations } from "../worker/src/once.js";
 
 const ECO = "deepseek/deepseek-v4.1-flash-eco", LUNA = "openai/gpt-6-luna", HAIKU = "anthropic/claude-haiku-5-5";
 const KEY = "sk-test-fake-key-123456";
@@ -210,6 +211,58 @@ test("a request that never ends holds up the next ones only for a while", async 
   await reach(() => paid.length === 2);
   open();
   for (const result of await Promise.all([stuck, renewed])) assert.equal(result.isError, false);
+});
+
+test("a long request keeps its reservation while it makes progress", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  const reach = async (ready) => { for (let i = 0; i < 2000 && !ready(); i++) await turn(); assert.ok(ready()); };
+  const minutes = 60_000, args = { texts: Array.from({ length: 513 }, (_, i) => `text ${i}`) };
+  // Five batches of four minutes each, so that all of it takes longer than a reservation.
+  for (let i = 0; i < 10; i++)
+    answers.push(async (path, body) => {
+      await new Promise((resolve) => setTimeout(resolve, 4 * minutes));
+      return answer(path, body);
+    });
+  const first = call("embed", args);
+  for (let batch = 1; batch <= 4; batch++) {
+    await reach(() => paid.length === batch);
+    await turn();
+    t.mock.timers.tick(4 * minutes);
+  }
+  await reach(() => paid.length === 5); // 16 minutes have gone.
+  const second = call("embed", args);
+  for (let i = 0; i < 200; i++) await turn();
+  assert.equal(paid.length, 5);
+  t.mock.timers.tick(4 * minutes);
+  const results = await Promise.all([first, second]);
+  assert.deepEqual(results.map(isReused), [false, true]);
+  assert.equal(JSON.parse(results[1].content[0].text).count, 513);
+  assert.equal(paid.length, 5);
+});
+
+test("abandoned reservations go without being asked for again", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 0 });
+  const running = new Reservations(100), never = new Promise(() => {});
+  let progress, finish;
+  running.run("abandoned", () => never);
+  const alive = running.run("alive", (report) => { progress = report; return new Promise((r) => { finish = r; }); });
+  t.mock.timers.setTime(99);
+  progress();
+  assert.ok(running.find("abandoned"));
+  t.mock.timers.setTime(100);
+  assert.equal(running.find("something else"), undefined);
+  assert.equal(running.size, 1);
+  assert.ok(running.find("alive"));
+
+  // One that was given up and ends after all leaves its successor alone.
+  t.mock.timers.setTime(199);
+  assert.equal(running.find("alive"), undefined);
+  const next = running.run("alive", () => never);
+  finish("late");
+  assert.equal(await alive, "late");
+  assert.ok(running.find("alive"));
+  assert.ok(next);
 });
 
 test("the purchase goes on after its client has gone", async () => {
